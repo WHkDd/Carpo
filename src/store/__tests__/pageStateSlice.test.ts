@@ -222,6 +222,82 @@ describe("pageStateSlice", () => {
     store.getState().removeBlocks(fid, page, ["b1", "b2"]);
     expect(store.getState().getEditingBlockId(fid, page)).toBe(null);
   });
+
+  it("updateArticle rebuilds assembled documentResults immediately", () => {
+    store.getState().addFile({ id: fid, path: "/a", name: "a", ext: "png", kind: "image" });
+    store.getState().addBlock(fid, page, block("b1"));
+    store.getState().addArticle(fid, page, { id: "a1", num: 1, title: "旧标题" }, ["b1"]);
+    store.getState().updateArticleOcrText(fid, "a1", "正文内容");
+    expect(store.getState().documentResults[fid]).toContain("旧标题");
+
+    store.getState().updateArticle(fid, "a1", { title: "新标题" });
+    expect(store.getState().documentResults[fid]).toContain("新标题");
+    expect(store.getState().documentResults[fid]).not.toContain("旧标题");
+  });
+
+  it("prunes articleOcrRegions, proofreadReviews, and selectedArticleIds when articles are removed", () => {
+    store.getState().addFile({ id: fid, path: "/a", name: "a", ext: "png", kind: "image" });
+    store.getState().addBlock(fid, page, block("b1"));
+    store.getState().addBlock(fid, page, block("b2"));
+    store.getState().addArticle(fid, page, { id: "a1", num: 1, title: "报道1" }, ["b1"]);
+    store.getState().addArticle(fid, page, { id: "a2", num: 2, title: "报道2" }, ["b2"]);
+    store.getState().setArticleOcrTexts(fid, { a1: "文1", a2: "文2" });
+    store.setState((s) => {
+      s.articleOcrRegions[fid] = {
+        a1: "1:0,0,10,10",
+        a2: "1:0,0,10,10",
+      };
+      s.selectedArticleIds = ["a1", "a2"];
+    });
+    store.getState().setProofreadReviews(fid, {
+      "article:a1": {
+        target: { mode: "grouped", articleId: "a1" },
+        baseText: "文1",
+        suggestions: [],
+        model: "gpt-4o",
+        discarded: 0,
+        status: "pending",
+        createdAt: 1,
+      },
+      "article:a2": {
+        target: { mode: "grouped", articleId: "a2" },
+        baseText: "文2",
+        suggestions: [],
+        model: "gpt-4o",
+        discarded: 0,
+        status: "pending",
+        createdAt: 2,
+      },
+    });
+
+    // Emptying a1 via removeBlocks must prune all derived state for a1.
+    store.getState().removeBlocks(fid, page, ["b1"]);
+    expect(store.getState().articleOcrTexts[fid]).toEqual({ a2: "文2" });
+    expect(store.getState().articleOcrRegions[fid]?.a1).toBeUndefined();
+    expect(store.getState().articleOcrRegions[fid]?.a2).toBeDefined();
+    expect(store.getState().proofreadReviews[fid]?.["article:a1"]).toBeUndefined();
+    expect(store.getState().proofreadReviews[fid]?.["article:a2"]).toBeDefined();
+    expect(store.getState().selectedArticleIds).toEqual(["a2"]);
+
+    // clearArticles prunes the rest.
+    store.getState().clearArticles(fid);
+    expect(store.getState().articleOcrTexts[fid]).toBeUndefined();
+    expect(store.getState().articleOcrRegions[fid]).toBeUndefined();
+    expect(store.getState().proofreadReviews[fid]).toBeUndefined();
+    expect(store.getState().selectedArticleIds).toEqual([]);
+  });
+
+  it("updateBlocks patches multiple blocks in one update", () => {
+    store.getState().addBlock(fid, page, block("b1"));
+    store.getState().addBlock(fid, page, block("b2"));
+    store.getState().updateBlocks(fid, page, [
+      { id: "b1", patch: { x: 15, y: 20 } },
+      { id: "b2", patch: { x: 30, y: 40 } },
+    ]);
+    const blocks = store.getState().getPageState(fid, page).blocks;
+    expect(blocks[0]).toMatchObject({ id: "b1", x: 15, y: 20 });
+    expect(blocks[1]).toMatchObject({ id: "b2", x: 30, y: 40 });
+  });
 });
 
 describe("batch metadata actions", () => {

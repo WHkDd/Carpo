@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{JobEventKind, ProgressStage};
-use crate::config::{self, NonSecretSettings, Provider};
+use crate::config::{NonSecretSettings, Provider};
 use crate::error::{AppError, AppResult};
 use crate::jobs::grouped::secret_key_for_provider;
 use crate::ocr::proofread::{anchor_suggestions, parse_suggestions, ProofreadSuggestion};
@@ -49,7 +49,6 @@ pub struct ProofreadUnit {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProofreadRequest {
-    #[allow(dead_code)]
     pub file_id: String,
     pub units: Vec<ProofreadUnit>,
     /// Snapshot of the settings the frontend *confirmed* when it started the
@@ -123,10 +122,6 @@ struct ErrorEvent {
     error: String,
 }
 
-pub fn spawn(state: Arc<AppState>, req: ProofreadRequest, job_id: Uuid, token: CancellationToken) {
-    spawn_inner(state, req, job_id, token, None);
-}
-
 pub fn spawn_with_settings(
     state: Arc<AppState>,
     req: ProofreadRequest,
@@ -134,19 +129,7 @@ pub fn spawn_with_settings(
     token: CancellationToken,
     settings: NonSecretSettings,
 ) {
-    spawn_inner(state, req, job_id, token, Some(settings));
-}
-
-fn spawn_inner(
-    state: Arc<AppState>,
-    req: ProofreadRequest,
-    job_id: Uuid,
-    token: CancellationToken,
-    settings: Option<NonSecretSettings>,
-) {
-    if let Some(settings) = settings.as_ref() {
-        crate::i18n::set_language(settings.language.unwrap_or_default());
-    }
+    crate::i18n::set_language(settings.language.unwrap_or_default());
     tokio::spawn(async move {
         let outcome = run(Arc::clone(&state), req, job_id, token, settings).await;
         state.jobs.remove(job_id);
@@ -168,12 +151,8 @@ async fn run(
     req: ProofreadRequest,
     job_id: Uuid,
     token: CancellationToken,
-    settings: Option<NonSecretSettings>,
+    settings: NonSecretSettings,
 ) -> AppResult<()> {
-    let settings = match settings {
-        Some(settings) => settings,
-        None => config::load(&state.data_dir)?,
-    };
     // The request's snapshot wins over the disk: `validate` already checked
     // exactly this merged view, and running anything else would silently
     // diverge from what the user picked in the menu.
@@ -311,10 +290,11 @@ async fn run_one_unit(
         &token,
     );
     let raw = tokio::select! {
-        r = chat_call => r,
+        biased;
         _ = token.cancelled() => {
             return UnitOutcome::Cancelled;
         }
+        r = chat_call => r,
     };
 
     match raw {
@@ -515,23 +495,23 @@ pub fn validate(req: &ProofreadRequest, settings: &NonSecretSettings) -> AppResu
         unit_chars_total += chars;
 
         for image in &unit.images {
-            check_image_b64(&unit.key, image)?;
             image_count += 1;
+            if image_count > MAX_IMAGES {
+                return Err(AppError::Config(crate::trf!(
+                    "本次校对的原图过多：超过上限 {} 张。请缩小范围后分批校对。",
+                    "Too many page images in this proofread request: over the limit of {}. Narrow the selection and proofread in batches.",
+                    MAX_IMAGES
+                )));
+            }
             image_bytes_total = image_bytes_total.saturating_add(image.len());
-        }
-        if image_count > MAX_IMAGES {
-            return Err(AppError::Config(crate::trf!(
-                "本次校对的原图过多：超过上限 {} 张。请缩小范围后分批校对。",
-                "Too many page images in this proofread request: over the limit of {}. Narrow the selection and proofread in batches.",
-                MAX_IMAGES
-            )));
-        }
-        if image_bytes_total > MAX_IMAGES_TOTAL_B64_BYTES {
-            return Err(AppError::Config(crate::trf!(
-                "本次校对的原图总量过大：超过上限 {} 字节。请缩小范围后分批校对。",
-                "The page images in this proofread request are too large in total: over the limit of {} bytes. Narrow the selection and proofread in batches.",
-                MAX_IMAGES_TOTAL_B64_BYTES
-            )));
+            if image_bytes_total > MAX_IMAGES_TOTAL_B64_BYTES {
+                return Err(AppError::Config(crate::trf!(
+                    "本次校对的原图总量过大：超过上限 {} 字节。请缩小范围后分批校对。",
+                    "The page images in this proofread request are too large in total: over the limit of {} bytes. Narrow the selection and proofread in batches.",
+                    MAX_IMAGES_TOTAL_B64_BYTES
+                )));
+            }
+            check_image_b64(&unit.key, image)?;
         }
     }
     let provider = ocr::resolve_proofread_provider(settings);
@@ -628,7 +608,7 @@ mod tests {
             ocr_prompt: String::new(),
             paddle_url: String::new(),
             paddle_model: String::new(),
-            paddle_document_options: config::PaddleDocumentOptions::default(),
+            paddle_document_options: crate::config::PaddleDocumentOptions::default(),
             openai_model: "gpt-4o".into(),
             openrouter_model: "google/gemini-2.5-flash".into(),
             openai_compatible_base_url: String::new(),
@@ -754,7 +734,7 @@ mod tests {
             req,
             job_id,
             CancellationToken::new(),
-            Some(settings),
+            settings,
         )
         .await
         .unwrap();

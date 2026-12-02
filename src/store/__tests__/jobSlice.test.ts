@@ -316,5 +316,118 @@ describe("proofreadReviews", () => {
         "应用后又改过的文本"
       );
     });
+
+    it("restores textEdited to undefined when page was unedited prior to apply, and preserves true when previously edited", () => {
+      const store = makeStore();
+      openFile(store);
+      store.getState().setRecognizedPages("file-1", {
+        1: {
+          text: "本埠新聞，巳於昨日到達。",
+          status: "done",
+          sourceMode: "page_image",
+        },
+        2: {
+          text: "本埠新聞，巳於昨日到達。",
+          status: "done",
+          sourceMode: "page_image",
+          textEdited: true,
+        },
+      });
+      store.getState().setProofreadReviews("file-1", {
+        "page:1": pageReview({ target: { mode: "whole_file", page: 1 } }),
+        "page:2": pageReview({ target: { mode: "whole_file", page: 2 } }),
+      });
+
+      expect(store.getState().applyProofreadReview("file-1", "page:1")).toBe(true);
+      expect(store.getState().applyProofreadReview("file-1", "page:2")).toBe(true);
+      expect(store.getState().recognizedPages["file-1"]?.[1]?.textEdited).toBe(true);
+      expect(store.getState().recognizedPages["file-1"]?.[2]?.textEdited).toBe(true);
+
+      expect(store.getState().undoProofreadReview("file-1", "page:1")).toBe(true);
+      expect(store.getState().undoProofreadReview("file-1", "page:2")).toBe(true);
+      expect(store.getState().recognizedPages["file-1"]?.[1]?.textEdited).toBeUndefined();
+      expect(store.getState().recognizedPages["file-1"]?.[2]?.textEdited).toBe(true);
+    });
+  });
+
+  it("blocks verdict mutations once a review is applied", () => {
+    const store = makeStore();
+    openFile(store);
+    store.getState().setRecognizedPages("file-1", {
+      1: {
+        text: "本埠新聞，巳於昨日到達。",
+        status: "done",
+        sourceMode: "page_image",
+      },
+    });
+    store.getState().setProofreadReviews("file-1", {
+      "page:1": pageReview(),
+    });
+    expect(store.getState().applyProofreadReview("file-1", "page:1")).toBe(true);
+    store
+      .getState()
+      .setProofreadSuggestionVerdict("file-1", "page:1", 0, "rejected");
+    store
+      .getState()
+      .setProofreadCategoryVerdict("file-1", "page:1", "charform", "rejected");
+    expect(
+      store.getState().proofreadReviews["file-1"]!["page:1"]!.suggestions[0]!
+        .verdict
+    ).toBe("accepted");
+  });
+
+  it("ignores job result write-backs for removed files and uses live document metadata", () => {
+    const store = makeStore();
+    openFile(store);
+    store
+      .getState()
+      .addArticle("file-1", 1, { id: "a_1", num: 1, title: "报道1" }, []);
+    store.getState().updateDocumentMetadata("file-1", {
+      newspaperName: "旧报名",
+      newspaperDate: "1945-08-15",
+    });
+    // User edits newspaperName while the OCR job is in flight.
+    store.getState().updateDocumentMetadata("file-1", {
+      newspaperName: "申报新名",
+    });
+    store.getState().writeGroupedJobResults(
+      "file-1",
+      [{ id: "a_1", title: "报道1", region: "1:0,0,10,10" }],
+      {
+        job_id: "job-g",
+        cancelled: false,
+        results: [{ article_id: "a_1", text: "正文内容" }],
+        errors: [],
+      },
+      "旧报名",
+      "1945-08-15"
+    );
+    expect(store.getState().documentResults["file-1"]).toContain("申报新名");
+    expect(store.getState().documentResults["file-1"]).not.toContain("旧报名");
+
+    // Removing the file before job completion must not resurrect state.
+    store.getState().removeFile("file-1");
+    store.getState().writeWholeFileJobResults("file-1", "job-w", [1], {
+      job_id: "job-w",
+      cancelled: false,
+      source: "page_image",
+      results: [{ page: 1, text: "孤儿结果" }],
+      errors: [],
+    });
+    store.getState().writeGroupedJobResults(
+      "file-1",
+      [{ id: "a_1", title: "报道1" }],
+      {
+        job_id: "job-g2",
+        cancelled: false,
+        results: [{ article_id: "a_1", text: "孤儿报道" }],
+        errors: [],
+      },
+      "申报",
+      "1945-08-15"
+    );
+    expect(store.getState().recognizedPages["file-1"]).toBeUndefined();
+    expect(store.getState().pageOcrTexts["file-1"]).toBeUndefined();
+    expect(store.getState().articleOcrTexts["file-1"]).toBeUndefined();
   });
 });

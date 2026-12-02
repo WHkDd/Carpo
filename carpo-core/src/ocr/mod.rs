@@ -108,12 +108,17 @@ pub async fn recognize(
 ) -> AppResult<String> {
     match settings.provider {
         Provider::Paddleocr => {
-            check_endpoint(&settings.paddle_url)?;
+            let job_url = if settings.paddle_url.is_empty() {
+                paddle::DEFAULT_JOB_URL
+            } else {
+                &settings.paddle_url
+            };
+            check_endpoint(job_url)?;
             let _permit = gate::acquire(Provider::Paddleocr, cancel).await?;
             let token = secret.unwrap_or_default();
             paddle::recognize(
                 client,
-                &settings.paddle_url,
+                job_url,
                 token,
                 &settings.paddle_model,
                 req.image_bytes.to_vec(),
@@ -246,26 +251,27 @@ pub async fn list_models(
     }
 }
 
-/// Runs a fallible call up to `MAX_RETRIES` times, sleeping `BACKOFF_SECS
-/// [attempt]` between attempts. Only retries errors flagged `retryable`. The
-/// backoff sleep itself races against `cancel.cancelled()` so a cancel
-/// between attempts doesn't burn the full delay. Shared by OCR and the
-/// proofread pass — both make paid API calls with the same transient-error
-/// profile.
-pub async fn with_retry<F, Fut>(mut call: F, cancel: &CancellationToken) -> AppResult<String>
+pub(crate) async fn with_retry_t<T, F, Fut>(
+    mut call: F,
+    cancel: &CancellationToken,
+) -> AppResult<T>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = AppResult<String>>,
+    Fut: std::future::Future<Output = AppResult<T>>,
 {
     let mut last_err: Option<AppError> = None;
     for attempt in 0..MAX_RETRIES {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled("retry".into()));
+        }
         let delay = BACKOFF_SECS[attempt as usize];
         if delay > 0 {
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                biased;
                 _ = cancel.cancelled() => {
                     return Err(AppError::Cancelled("retry backoff".into()));
                 }
+                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
             }
         }
         match call().await {
@@ -285,7 +291,23 @@ where
         .unwrap_or_else(|| AppError::Internal("retry loop exhausted".into())))
 }
 
-/// `recognize` wrapped in the shared retry schedule.
+/// Runs a fallible call up to `MAX_RETRIES` times, sleeping `BACKOFF_SECS
+/// [attempt]` between attempts. Only retries errors flagged `retryable`. The
+/// backoff sleep itself races against `cancel.cancelled()` so a cancel
+/// between attempts doesn't burn the full delay. Shared by OCR and the
+/// proofread pass — both make paid API calls with the same transient-error
+/// profile.
+pub async fn with_retry<F, Fut>(call: F, cancel: &CancellationToken) -> AppResult<String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AppResult<String>>,
+{
+    with_retry_t(call, cancel).await
+}
+
+/// `recognize` wrapped in the shared retry schedule. Pre-encodes the base64
+/// `data:` URL once for OpenAI-family providers so retries do not repeatedly
+/// allocate and re-encode the same image payload.
 pub async fn recognize_with_retry(
     client: &reqwest::Client,
     settings: &NonSecretSettings,
@@ -293,7 +315,74 @@ pub async fn recognize_with_retry(
     req: OcrRequest<'_>,
     cancel: &CancellationToken,
 ) -> AppResult<String> {
-    with_retry(|| recognize(client, settings, secret, req, cancel), cancel).await
+    if matches!(settings.provider, Provider::Paddleocr) {
+        return with_retry(|| recognize(client, settings, secret, req, cancel), cancel).await;
+    }
+    let data_url = {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        format!("data:image/jpeg;base64,{}", STANDARD.encode(req.image_bytes))
+    };
+    with_retry(
+        || async {
+            match settings.provider {
+                Provider::Openai => {
+                    let _permit = gate::acquire(Provider::Openai, cancel).await?;
+                    openai::recognize_data_url(
+                        client,
+                        openai::OFFICIAL_BASE_URL,
+                        secret.unwrap_or_default(),
+                        &settings.openai_model,
+                        req.prompt,
+                        &data_url,
+                        "openai",
+                        cancel,
+                    )
+                    .await
+                }
+                Provider::Openrouter => {
+                    let _permit = gate::acquire(Provider::Openrouter, cancel).await?;
+                    openai::recognize_data_url(
+                        client,
+                        openai::OPENROUTER_BASE_URL,
+                        secret.unwrap_or_default(),
+                        &settings.openrouter_model,
+                        req.prompt,
+                        &data_url,
+                        "openrouter",
+                        cancel,
+                    )
+                    .await
+                }
+                Provider::OpenaiCompatible => {
+                    if settings.openai_compatible_base_url.is_empty() {
+                        return Err(AppError::Config(
+                            crate::tr!(
+                                "OpenAI-Compatible：尚未配置 Base URL，请在设置中填入。",
+                                "OpenAI-Compatible: no base URL configured — set one in Settings."
+                            )
+                            .into(),
+                        ));
+                    }
+                    check_endpoint(&settings.openai_compatible_base_url)?;
+                    let _permit = gate::acquire(Provider::OpenaiCompatible, cancel).await?;
+                    openai::recognize_data_url(
+                        client,
+                        &settings.openai_compatible_base_url,
+                        secret.unwrap_or_default(),
+                        &settings.openai_compatible_model,
+                        req.prompt,
+                        &data_url,
+                        "openai_compatible",
+                        cancel,
+                    )
+                    .await
+                }
+                Provider::Paddleocr => unreachable!(),
+            }
+        },
+        cancel,
+    )
+    .await
 }
 
 /// Which provider runs the proofread pass. `None` follows the OCR provider;
@@ -420,7 +509,9 @@ pub async fn chat(
     }
 }
 
-/// `chat` wrapped in the shared retry schedule.
+/// `chat` wrapped in the shared retry schedule. Formats the `data:` URLs once
+/// before entering the retry loop so retries don't repeatedly allocate up to
+/// 40 MB of image URL strings.
 pub async fn chat_with_retry(
     client: &reqwest::Client,
     settings: &NonSecretSettings,
@@ -429,8 +520,87 @@ pub async fn chat_with_retry(
     images_b64: &[String],
     cancel: &CancellationToken,
 ) -> AppResult<String> {
+    let provider = resolve_proofread_provider(settings);
+    let model = resolve_proofread_model(settings);
+    let prompt = proofread::prompt_for_unit(
+        &resolve_proofread_prompt(settings),
+        !images_b64.is_empty(),
+        crate::i18n::language(),
+    );
+    let data_urls: Vec<String> = images_b64
+        .iter()
+        .map(|b64| format!("data:image/jpeg;base64,{b64}"))
+        .collect();
     with_retry(
-        || chat(client, settings, secret, source_text, images_b64, cancel),
+        || async {
+            match provider {
+                Provider::Openai => {
+                    let _permit = gate::acquire(Provider::Openai, cancel).await?;
+                    openai::chat_text_data_urls(
+                        client,
+                        openai::OFFICIAL_BASE_URL,
+                        secret.unwrap_or_default(),
+                        &model,
+                        &prompt,
+                        source_text,
+                        &data_urls,
+                        proofread::PROOFREAD_MAX_TOKENS,
+                        "openai",
+                        cancel,
+                    )
+                    .await
+                }
+                Provider::Openrouter => {
+                    let _permit = gate::acquire(Provider::Openrouter, cancel).await?;
+                    openai::chat_text_data_urls(
+                        client,
+                        openai::OPENROUTER_BASE_URL,
+                        secret.unwrap_or_default(),
+                        &model,
+                        &prompt,
+                        source_text,
+                        &data_urls,
+                        proofread::PROOFREAD_MAX_TOKENS,
+                        "openrouter",
+                        cancel,
+                    )
+                    .await
+                }
+                Provider::OpenaiCompatible => {
+                    if settings.openai_compatible_base_url.is_empty() {
+                        return Err(AppError::Config(
+                            crate::tr!(
+                                "OpenAI-Compatible：尚未配置 Base URL，请在设置中填入。",
+                                "OpenAI-Compatible: no base URL configured — set one in Settings."
+                            )
+                            .into(),
+                        ));
+                    }
+                    check_endpoint(&settings.openai_compatible_base_url)?;
+                    let _permit = gate::acquire(Provider::OpenaiCompatible, cancel).await?;
+                    openai::chat_text_data_urls(
+                        client,
+                        &settings.openai_compatible_base_url,
+                        secret.unwrap_or_default(),
+                        &model,
+                        &prompt,
+                        source_text,
+                        &data_urls,
+                        proofread::PROOFREAD_MAX_TOKENS,
+                        "openai_compatible",
+                        cancel,
+                    )
+                    .await
+                }
+                Provider::Paddleocr => Err(AppError::Config(
+                    crate::tr!(
+                        "校对需要支持对话的提供商（OpenAI / OpenRouter / OpenAI-Compatible）；PaddleOCR 仅用于识别。",
+                        "Proofreading needs a chat-capable provider (OpenAI / OpenRouter / OpenAI-Compatible); PaddleOCR is recognition-only."
+                    )
+                    .into(),
+                )),
+            }
+        },
         cancel,
     )
     .await
@@ -601,5 +771,35 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(err, AppError::Cancelled(_)));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn empty_paddle_url_uses_default_before_endpoint_check() {
+        // With an empty `paddle_url` and no token, `recognize` must fall back
+        // to `DEFAULT_JOB_URL` before `check_endpoint`, reaching Paddle's
+        // missing-token check rather than failing URL validation.
+        let settings = paddle_settings(String::new());
+        let req = OcrRequest {
+            image_bytes: b"x",
+            prompt: "",
+        };
+        let err = recognize(
+            &reqwest::Client::new(),
+            &settings,
+            None,
+            req,
+            &never_cancelled(),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            AppError::Config(msg) => {
+                assert!(
+                    msg.contains("Token") || msg.contains("token"),
+                    "expected missing-token config error after default URL fallback, got: {msg}"
+                );
+            }
+            other => panic!("expected Config error, got {other:?}"),
+        }
     }
 }

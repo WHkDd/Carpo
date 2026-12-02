@@ -174,27 +174,87 @@ pub fn anchor_suggestions(
 }
 
 /// Extracts a JSON array out of a model response. Models wrap arrays in
-/// Markdown fences, prefix them with prose, or trail them with commentary;
-/// this takes the first `[` … last `]` span, with a dedicated path for
-/// `` ```json … ``` `` fences.
+/// Markdown fences, prefix them with prose, or trail them with commentary
+/// (which may itself contain bracketed tokens such as `[待核]`). Prefer a
+/// complete, syntactically valid JSON array (scanning fenced blocks first,
+/// then any `[` in the text via `serde_json`'s streaming parser), falling back
+/// to the raw `[`..`]` span only when no valid array parses so malformed or
+/// truncated payloads still surface their parse error.
 pub fn extract_json_array(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("```") {
-        let after_open = trimmed.strip_prefix("```").unwrap_or(trimmed);
-        let after_lang = after_open.strip_prefix("json").unwrap_or(after_open);
-        let body = after_lang.trim_start_matches(['\r', '\n']);
-        if let Some(end) = body.find("```") {
-            return extract_json_array(&body[..end]);
+    if let Some(valid) = find_valid_json_array_in_fences(trimmed) {
+        return Some(valid);
+    }
+    if let Some(valid) = find_valid_json_array(trimmed) {
+        return Some(valid);
+    }
+    if let Some(fenced) = first_fenced_body(trimmed) {
+        if let Some(slice) = raw_bracket_span(fenced) {
+            return Some(slice);
         }
     }
-    let start = trimmed.find('[')?;
-    let end = trimmed.rfind(']')?;
+    raw_bracket_span(trimmed)
+}
+
+fn find_valid_json_array_in_fences(text: &str) -> Option<&str> {
+    let mut cursor = 0;
+    while let Some(open_rel) = text[cursor..].find("```") {
+        let after_open = &text[cursor + open_rel + 3..];
+        let after_lang = after_open
+            .find('\n')
+            .map(|nl| &after_open[nl + 1..])
+            .unwrap_or(after_open);
+        let Some(close_rel) = after_lang.find("```") else {
+            break;
+        };
+        let body = after_lang[..close_rel].trim();
+        if let Some(valid) = find_valid_json_array(body) {
+            return Some(valid);
+        }
+        let after_lang_offset = after_lang.as_ptr() as usize - text.as_ptr() as usize;
+        cursor = after_lang_offset + close_rel + 3;
+        if cursor >= text.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn first_fenced_body(text: &str) -> Option<&str> {
+    let open = text.find("```")?;
+    let after_open = &text[open + 3..];
+    let body = after_open
+        .find('\n')
+        .map(|nl| &after_open[nl + 1..])
+        .unwrap_or(after_open);
+    let end = body.find("```")?;
+    Some(body[..end].trim())
+}
+
+fn find_valid_json_array(text: &str) -> Option<&str> {
+    for (start, ch) in text.char_indices() {
+        if ch != '[' {
+            continue;
+        }
+        let mut stream =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+        if matches!(stream.next(), Some(Ok(serde_json::Value::Array(_)))) {
+            let end = start + stream.byte_offset();
+            if end > start {
+                return Some(&text[start..end]);
+            }
+        }
+    }
+    None
+}
+
+fn raw_bracket_span(text: &str) -> Option<&str> {
+    let start = text.find('[')?;
+    let end = text.rfind(']')?;
     if end < start {
         return None;
     }
-    // Both delimiters are single-byte ASCII, so slicing at their byte
-    // indices is always on char boundaries.
-    Some(&trimmed[start..=end])
+    Some(&text[start..=end])
 }
 
 /// Parses a model response into suggestions. Parse failures are reported
@@ -403,5 +463,19 @@ mod tests {
             }
             other => panic!("expected Ocr, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extract_ignores_bracket_tokens_in_surrounding_prose() {
+        let payload = r#"说明：以下列出 [待核] 条目：
+[{"before":"巳","after":"已","context_before":"本埠","category":"charform","confidence":0.9,"reason":"字形"}]
+注：未确认处已标 [待核]。"#;
+        let extracted = extract_json_array(payload).expect("valid array extracted");
+        let parsed = parse_suggestions(extracted).expect("array parses");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].before, "巳");
+
+        let fenced = "前置说明 [待核]\n```json\n[]\n```\n后置说明 [待核]";
+        assert_eq!(extract_json_array(fenced), Some("[]"));
     }
 }

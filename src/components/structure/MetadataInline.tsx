@@ -27,10 +27,14 @@ export function MetadataInline() {
   return (
     <div className="grid grid-cols-2 gap-2">
       <div>
-        <label className="mb-1 block text-[11px] font-medium text-foreground-subtle">
+        <label
+          htmlFor="metadata-newspaper-name"
+          className="mb-1 block text-[11px] font-medium text-foreground-subtle"
+        >
           {t("metadata.newspaperName")}
         </label>
         <input
+          id="metadata-newspaper-name"
           type="text"
           value={docState.newspaperName}
           onChange={handleNameChange}
@@ -39,10 +43,14 @@ export function MetadataInline() {
         />
       </div>
       <div>
-        <label className="mb-1 block text-[11px] font-medium text-foreground-subtle">
+        <label
+          htmlFor="metadata-newspaper-date"
+          className="mb-1 block text-[11px] font-medium text-foreground-subtle"
+        >
           {t("metadata.date")}
         </label>
         <input
+          id="metadata-newspaper-date"
           type="text"
           value={docState.newspaperDate}
           onChange={handleDateChange}

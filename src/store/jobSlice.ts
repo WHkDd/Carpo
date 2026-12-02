@@ -703,9 +703,9 @@ export const createJobSlice: StateCreator<
     }),
   setProofreadSuggestionVerdict: (fileId, key, index, verdict, editedAfter) =>
     set((state) => {
-      const suggestion = state.proofreadReviews[fileId]?.[key]?.suggestions[
-        index
-      ];
+      const review = state.proofreadReviews[fileId]?.[key];
+      if (!review || review.status === "applied") return;
+      const suggestion = review.suggestions[index];
       if (!suggestion) return;
       suggestion.verdict = verdict;
       if (verdict === "edited") {
@@ -717,7 +717,7 @@ export const createJobSlice: StateCreator<
   setProofreadCategoryVerdict: (fileId, key, category, verdict) =>
     set((state) => {
       const review = state.proofreadReviews[fileId]?.[key];
-      if (!review) return;
+      if (!review || review.status === "applied") return;
       for (const suggestion of review.suggestions) {
         if (suggestion.category === category) {
           suggestion.verdict = verdict;
@@ -729,6 +729,7 @@ export const createJobSlice: StateCreator<
     const state = get();
     const review = state.proofreadReviews[fileId]?.[key];
     if (!review || review.status === "applied") return false;
+    if (!state.files.some((f) => f.id === fileId)) return false;
     const current = proofreadTargetText(state, fileId, review.target);
     if (current === null || current !== review.baseText) return false;
     const result = reviewOutput(review);
@@ -736,14 +737,33 @@ export const createJobSlice: StateCreator<
     // A valid no-op stays pending: writing identical text would mark the page
     // edited and discard its block layout in reading-PDF exports.
     if (nextText === current) return true;
-    if (review.target.mode === "whole_file") {
-      get().updateRecognizedPageText(fileId, review.target.page, nextText);
-    } else {
-      get().updateArticleOcrText(fileId, review.target.articleId, nextText);
-    }
     set((s) => {
       const r = s.proofreadReviews[fileId]?.[key];
       if (!r) return;
+      if (r.target.mode === "whole_file") {
+        const page = r.target.page;
+        const prevTexts = s.pageOcrTexts[fileId] ?? {};
+        s.pageOcrTexts[fileId] = { ...prevTexts, [page]: nextText };
+        const prevPages = s.recognizedPages[fileId] ?? {};
+        const prev = prevPages[page];
+        r.priorTextEdited = Boolean(prev?.textEdited);
+        s.recognizedPages[fileId] = {
+          ...prevPages,
+          [page]: prev
+            ? { ...prev, text: nextText, textEdited: true }
+            : {
+                text: nextText,
+                status: "done",
+                sourceMode: "page_image",
+                textEdited: true,
+              },
+        };
+      } else {
+        const prev = s.articleOcrTexts[fileId] ?? {};
+        s.articleOcrTexts[fileId] = { ...prev, [r.target.articleId]: nextText };
+        const doc = s.documentStates[fileId];
+        if (doc) rebuildDocumentResult(s, fileId, doc);
+      }
       r.status = "applied";
       r.appliedText = nextText;
       r.appliedConflictSkipped = result.conflictSkipped;
@@ -754,21 +774,39 @@ export const createJobSlice: StateCreator<
     const state = get();
     const review = state.proofreadReviews[fileId]?.[key];
     if (!review || review.status !== "applied") return false;
+    if (!state.files.some((f) => f.id === fileId)) return false;
     const current = proofreadTargetText(state, fileId, review.target);
     if (review.appliedText !== undefined && current !== review.appliedText) {
       return false;
     }
-    if (review.target.mode === "whole_file") {
-      get().updateRecognizedPageText(fileId, review.target.page, review.baseText);
-    } else {
-      get().updateArticleOcrText(fileId, review.target.articleId, review.baseText);
-    }
     set((s) => {
       const r = s.proofreadReviews[fileId]?.[key];
       if (!r) return;
+      if (r.target.mode === "whole_file") {
+        const page = r.target.page;
+        const prevTexts = s.pageOcrTexts[fileId] ?? {};
+        s.pageOcrTexts[fileId] = { ...prevTexts, [page]: r.baseText };
+        const prevPages = s.recognizedPages[fileId] ?? {};
+        const prev = prevPages[page];
+        const restored: RecognizedPage = prev
+          ? { ...prev, text: r.baseText }
+          : { text: r.baseText, status: "done", sourceMode: "page_image" };
+        if (r.priorTextEdited) {
+          restored.textEdited = true;
+        } else {
+          delete restored.textEdited;
+        }
+        s.recognizedPages[fileId] = { ...prevPages, [page]: restored };
+      } else {
+        const prev = s.articleOcrTexts[fileId] ?? {};
+        s.articleOcrTexts[fileId] = { ...prev, [r.target.articleId]: r.baseText };
+        const doc = s.documentStates[fileId];
+        if (doc) rebuildDocumentResult(s, fileId, doc);
+      }
       r.status = "pending";
       delete r.appliedText;
       delete r.appliedConflictSkipped;
+      delete r.priorTextEdited;
     });
     return true;
   },
@@ -808,12 +846,14 @@ export const createJobSlice: StateCreator<
           ? t("job.recognizeFailed", { message: errMsg })
           : t("job.notRecognized");
     }
-    // Merge into the per-file map first, then re-assemble the full document
-    // from *every* article that has text — including ones OCR'd in prior
-    // partial runs. The article order follows the current document state so
-    // re-ordering after OCR is honored.
-    get().setArticleOcrTexts(fileId, perArticle);
     set((state) => {
+      if (!state.files.some((f) => f.id === fileId)) return;
+      const merged = {
+        ...(state.articleOcrTexts[fileId] ?? {}),
+        ...perArticle,
+      };
+      state.articleOcrTexts[fileId] = merged;
+
       const regions = { ...(state.articleOcrRegions[fileId] ?? {}) };
       for (const a of requested) {
         // A failure marker describes no region; it is retried regardless.
@@ -821,16 +861,19 @@ export const createJobSlice: StateCreator<
         else delete regions[a.id];
       }
       state.articleOcrRegions[fileId] = regions;
+
+      const doc = state.documentStates[fileId];
+      const liveName = doc ? doc.newspaperName : newspaperName;
+      const liveDate = doc ? doc.newspaperDate : newspaperDate;
+      const ordered = (doc?.articles ?? [])
+        .map((a) => ({ id: a.id, title: a.title, text: merged[a.id] ?? "" }))
+        .filter((a) => a.text.length > 0);
+      state.documentResults[fileId] = assembleDocument({
+        newspaperName: liveName,
+        newspaperDate: liveDate,
+        articles: ordered,
+      });
     });
-    const doc = get().getDocumentState(fileId);
-    const merged = get().articleOcrTexts[fileId] ?? {};
-    const ordered = doc.articles
-      .map((a) => ({ id: a.id, title: a.title, text: merged[a.id] ?? "" }))
-      .filter((a) => a.text.length > 0);
-    get().setDocumentResult(
-      fileId,
-      assembleDocument({ newspaperName, newspaperDate, articles: ordered })
-    );
   },
   writeWholeFileJobResults: (fileId, jobId, requestedPages, payload) => {
     // Zip requestedPages with results/errors, then write normalized page
@@ -873,7 +916,21 @@ export const createJobSlice: StateCreator<
               sourceJobId: jobId,
             };
     }
-    get().setRecognizedPages(fileId, perPage);
+    set((state) => {
+      if (!state.files.some((f) => f.id === fileId)) return;
+      const prevPages = state.recognizedPages[fileId] ?? {};
+      const nextPages: Record<number, RecognizedPage> = { ...prevPages };
+      const prevTexts = state.pageOcrTexts[fileId] ?? {};
+      const nextTexts: Record<number, string> = { ...prevTexts };
+      for (const [rawPage, pageResult] of Object.entries(perPage)) {
+        const page = Number(rawPage);
+        if (!Number.isFinite(page)) continue;
+        nextPages[page] = mergeRecognizedPage(prevPages[page], pageResult);
+        nextTexts[page] = pageResult.text;
+      }
+      state.recognizedPages[fileId] = nextPages;
+      state.pageOcrTexts[fileId] = nextTexts;
+    });
   },
   setBatchExport: (next) =>
     set((state) => {

@@ -32,7 +32,6 @@ export interface FileViewSlice {
     panY: number
   ) => void;
   setFilePan: (fileId: string, panX: number, panY: number) => void;
-  getFileView: (fileId: string) => FileView;
 }
 
 export const createFileViewSlice: StateCreator<
@@ -46,7 +45,7 @@ export const createFileViewSlice: StateCreator<
   [["zustand/immer", never]],
   [],
   FileViewSlice
-> = (set, get) => ({
+> = (set) => ({
   fileViews: {},
   setFileView: (fileId, view) =>
     set((state) => {
@@ -75,5 +74,4 @@ export const createFileViewSlice: StateCreator<
         isFit: false,
       };
     }),
-  getFileView: (fileId) => get().fileViews[fileId] ?? DEFAULT_FILE_VIEW,
 });

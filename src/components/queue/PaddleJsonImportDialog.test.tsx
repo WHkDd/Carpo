@@ -18,7 +18,6 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 vi.mock("@tauri-apps/plugin-log", () => ({ warn: vi.fn() }));
 
 vi.mock("@/lib/tauri", () => ({
-  analyzePaddleJson: vi.fn(),
   exportLayoutPdf: vi.fn(),
   exportReadingMarkdown: vi.fn(),
   importPaddleJson: vi.fn(),

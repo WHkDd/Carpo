@@ -45,8 +45,13 @@ COPY carpo-core ./carpo-core
 COPY carpo-server ./carpo-server
 COPY src-tauri/scripts ./src-tauri/scripts
 COPY src-tauri/pdfium ./src-tauri/pdfium
-RUN bash src-tauri/scripts/fetch_pdfium.sh linux-x64 \
-  && bash src-tauri/scripts/fetch_pdfium.sh linux-arm64
+RUN case "${TARGETARCH}" in \
+    amd64) pdfium_arch="linux-x64" ;; \
+    arm64) pdfium_arch="linux-arm64" ;; \
+    *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+  esac \
+  && bash src-tauri/scripts/fetch_pdfium.sh "${pdfium_arch}" \
+  && cp "src-tauri/pdfium/${pdfium_arch}/libpdfium.so" /usr/local/lib/libpdfium.so
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
   --mount=type=cache,target=/usr/local/cargo/git \
   --mount=type=cache,target=/app/target \
@@ -67,17 +72,8 @@ RUN apt-get update \
   && mkdir -p /app /data \
   && chown -R carpo:carpo /app /data
 WORKDIR /app
-ARG TARGETARCH
 COPY --from=builder /usr/local/bin/carpo-server /usr/local/bin/carpo-server
-COPY --from=builder /app/src-tauri/pdfium/linux-x64/libpdfium.so /tmp/pdfium-linux-x64.so
-COPY --from=builder /app/src-tauri/pdfium/linux-arm64/libpdfium.so /tmp/pdfium-linux-arm64.so
-RUN case "${TARGETARCH}" in \
-    amd64) cp /tmp/pdfium-linux-x64.so /app/libpdfium.so ;; \
-    arm64) cp /tmp/pdfium-linux-arm64.so /app/libpdfium.so ;; \
-    *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
-  esac \
-  && rm -f /tmp/pdfium-linux-*.so \
-  && chown carpo:carpo /app/libpdfium.so
+COPY --from=builder --chown=carpo:carpo /usr/local/lib/libpdfium.so /app/libpdfium.so
 COPY --from=frontend --chown=carpo:carpo /app/dist /app/dist
 # 0.0.0.0 here, loopback in the binary's own default: inside a container the
 # namespace is the boundary, and the published port is the operator's decision.

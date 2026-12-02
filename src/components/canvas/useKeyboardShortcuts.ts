@@ -1,11 +1,19 @@
 import { useEffect, useCallback } from "react";
 import { useStore } from "@/store";
+import { isImeCommit } from "@/lib/ime";
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   return target.isContentEditable;
+}
+
+function hasOpenModal(): boolean {
+  return (
+    typeof document !== "undefined" &&
+    document.querySelector('[role="dialog"], [role="alertdialog"]') !== null
+  );
 }
 
 // Window-level keyboard events fire in browse mode too, so this helper
@@ -70,18 +78,26 @@ export function useKeyboardShortcuts({
           return editingId ? [editingId] : [];
         })();
     if (ids.length === 0) return;
-    for (const id of ids) {
-      const ps = s.getPageState(fileId, page);
-      const block = ps.blocks.find((b) => b.id === id);
-      if (!block) continue;
-      s.updateBlock(fileId, page, id, { x: block.x + dx, y: block.y + dy });
+    const ps = s.getPageState(fileId, page);
+    const idSet = new Set(ids);
+    const updates = ps.blocks
+      .filter((b) => idSet.has(b.id))
+      .map((b) => ({ id: b.id, patch: { x: b.x + dx, y: b.y + dy } }));
+    if (updates.length > 0) {
+      s.updateBlocks(fileId, page, updates);
     }
   }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!enabled) return;
-      if (isEditableTarget(e.target)) return;
+      if (!enabled || e.defaultPrevented || isImeCommit(e)) return;
+      if (isEditableTarget(e.target) || hasOpenModal()) return;
+
+      // Only claim canvas draw shortcuts when manual draw mode is actually
+      // active — otherwise browse-mode ⌘G (AppShell), list navigation, and
+      // browser defaults would be swallowed by a no-op preventDefault.
+      const ctx = getActiveDrawCtx();
+      if (!ctx) return;
 
       // ⌘Z / Ctrl+Z
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
@@ -99,8 +115,11 @@ export function useKeyboardShortcuts({
 
       // Arrow keys nudge
       if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
-        const ctx = getActiveDrawCtx();
-        if (!ctx) return;
+        const s = useStore.getState();
+        const hasTarget =
+          s.getSelectionOrder(ctx.fileId, ctx.page).length > 0 ||
+          s.getEditingBlockId(ctx.fileId, ctx.page) !== null;
+        if (!hasTarget) return;
         e.preventDefault();
         const step = e.shiftKey ? 8 : 1;
         let dx = 0;
@@ -115,6 +134,11 @@ export function useKeyboardShortcuts({
 
       // Delete / Backspace
       if (e.key === "Delete" || e.key === "Backspace") {
+        const s = useStore.getState();
+        const hasTarget =
+          s.getSelectionOrder(ctx.fileId, ctx.page).length > 0 ||
+          s.getEditingBlockId(ctx.fileId, ctx.page) !== null;
+        if (!hasTarget) return;
         e.preventDefault();
         handleDelete();
         return;

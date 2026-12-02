@@ -168,7 +168,10 @@ export function LayoutBlockList({ fileId, page, layout }: LayoutBlockListProps) 
                   // Focus, not click: tabbing between blocks moves the canvas
                   // highlight too, so the feature is not mouse-only.
                   onFocus={() => setEditingLayoutBlock(fileId, { page, index })}
-                  onBlur={() => setEditingLayoutBlock(fileId, null)}
+                  onBlur={() => {
+                    flushWriteBack();
+                    setEditingLayoutBlock(fileId, null);
+                  }}
                   onChange={(e) => {
                     const nextValue = e.target.value;
                     setDrafts((prev) => ({ ...prev, [index]: nextValue }));

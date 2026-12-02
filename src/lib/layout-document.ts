@@ -23,16 +23,49 @@ export interface LayoutPage {
   dimensionsApproximate?: boolean;
 }
 
-export interface RecognizedLayoutPage extends LayoutPage {
-  /** True when this page was flattened from a page-level user edit instead of
-   *  Paddle's original block list. */
-  textEdited?: boolean;
-}
-
 export interface LayoutDocument {
   /** Reserved for future GLM-OCR adapter; Paddle is the only producer today. */
   source: LayoutDocumentSource | string;
   pages: LayoutPage[];
+}
+
+export interface RecognizedPageLayoutInput {
+  text: string;
+  layout?: LayoutPage;
+  textEdited?: boolean;
+}
+
+/** Pure mapping from recognized pages to the reading-edition document.
+ *  条 8: a page the user *edited to empty* must never fall back to its old
+ *  OCR layout (the reading PDF would otherwise resurrect the deleted text).
+ *  Only pages that were never touched keep the original layout; an emptied
+ *  page becomes a page with no blocks, which the Rust reading-edition builder
+ *  renders as a page-number anchor only. */
+export function buildLayoutDocumentFromRecognizedPages(
+  pages: Record<number, RecognizedPageLayoutInput> | undefined,
+): LayoutDocument | null {
+  const layoutPages = Object.values(pages ?? {})
+    .map((entry) => {
+      if (!entry.layout) return null;
+      if (!entry.textEdited) return entry.layout;
+      if (entry.text.trim().length === 0) {
+        return { ...entry.layout, blocks: [] };
+      }
+      const editedBlock: LayoutBlock = {
+        label: "text",
+        text: entry.text,
+        bbox: [0, 0, entry.layout.width, entry.layout.height],
+        order: 1,
+      };
+      return {
+        ...entry.layout,
+        blocks: [editedBlock],
+      };
+    })
+    .filter((page): page is LayoutPage => !!page)
+    .sort((a, b) => a.index - b.index);
+  if (layoutPages.length === 0) return null;
+  return { source: "paddle", pages: layoutPages };
 }
 
 /**

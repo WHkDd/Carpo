@@ -20,11 +20,6 @@ import { cn } from "@/lib/utils";
 import { assembleDocument } from "@/lib/format-doc";
 import { appErrorMessage } from "@/lib/ipc-types";
 import { copyText, isTauriRuntime, saveTextFile } from "@/lib/runtime";
-import {
-  type LayoutBlock,
-  type LayoutDocument,
-  type LayoutPage,
-} from "@/lib/layout-document";
 import { BatchExportDialog } from "@/components/queue/BatchExportDialog";
 import type { BatchExportFormat } from "@/store/jobSlice";
 import { PageJumpControl } from "@/components/layout/PageJumpControl";
@@ -84,39 +79,6 @@ function hasRecognizedPageText(
   return Object.values(pages ?? {}).some((entry) => entry.text.length > 0);
 }
 
-/** Pure mapping from recognized pages to the reading-edition document —
- *  exported for tests. 条 8: a page the user *edited to empty* must never
- *  fall back to its old OCR layout (the reading PDF would otherwise
- *  resurrect the deleted text). Only pages that were never touched keep the
- *  original layout; an emptied page becomes a page with no blocks, which the
- *  Rust reading-edition builder renders as a page-number anchor only. */
-export function buildLayoutDocumentFromRecognizedPages(
-  pages: Record<number, RecognizedPage> | undefined,
-): LayoutDocument | null {
-  const layoutPages = Object.values(pages ?? {})
-    .map((entry) => {
-      if (!entry.layout) return null;
-      if (!entry.textEdited) return entry.layout;
-      if (entry.text.trim().length === 0) {
-        return { ...entry.layout, blocks: [] };
-      }
-      const editedBlock: LayoutBlock = {
-        label: "text",
-        text: entry.text,
-        bbox: [0, 0, entry.layout.width, entry.layout.height],
-        order: 1,
-      };
-      return {
-        ...entry.layout,
-        blocks: [editedBlock],
-      };
-    })
-    .filter((page): page is LayoutPage => !!page)
-    .sort((a, b) => a.index - b.index);
-  if (layoutPages.length === 0) return null;
-  return { source: "paddle", pages: layoutPages };
-}
-
 /**
  * Assembles the bulk text from a store *snapshot* rather than from subscribed
  * values.
@@ -151,87 +113,29 @@ function selectBulkText(state: AppStore, fileId: string): string {
   });
 }
 
-function useBulkOcrText() {
-  const fileId = useStore((s) => s.currentFileId);
-  const recognitionMode = useStore((s) => s.recognitionMode);
-  const documentResults = useStore((s) => s.documentResults);
-  const articleOcrTexts = useStore((s) => s.articleOcrTexts);
-  const articles = useStore((s) => s.getDocumentState(fileId ?? "").articles);
-  const pageOcrTexts = useStore((s) => s.pageOcrTexts);
-  const recognizedPages = useStore((s) => s.recognizedPages);
-  const files = useStore((s) => s.files);
-
-  const fileEntry = useMemo(
-    () => files.find((f) => f.id === fileId) ?? null,
-    [files, fileId],
-  );
-
-  const getBulkText = useCallback(() => {
-    if (!fileId) return "";
-    return selectBulkText(useStore.getState(), fileId);
-  }, [fileId]);
-
-  const hasBulkText = useMemo(() => {
-    if (!fileId) return false;
-    if (recognitionMode === "whole_file") {
-      const pages = recognizedPages[fileId];
-      if (hasRecognizedPageText(pages)) return true;
-      const legacyPages = pageOcrTexts[fileId] ?? {};
-      return Object.values(legacyPages).some((t) => t && t.length > 0);
-    }
-    if ((documentResults[fileId] ?? "").length > 0) return true;
-    const texts = articleOcrTexts[fileId] ?? {};
-    return articles.some((a) => (texts[a.id] ?? "").length > 0);
-  }, [
-    fileId,
-    recognitionMode,
-    recognizedPages,
-    pageOcrTexts,
-    documentResults,
-    articleOcrTexts,
-    articles,
-  ]);
-
-  // Whether a reading-view PDF is available at all. Only the boolean is
-  // derived on the render path; the document itself is rebuilt on demand from
-  // a fresh snapshot, for the same reason `getBulkText` is.
-  const hasLayoutDocument = useMemo(() => {
-    if (!fileId || recognitionMode !== "whole_file") return false;
-    return Object.values(recognizedPages[fileId] ?? {}).some((p) => !!p.layout);
-  }, [fileId, recognitionMode, recognizedPages]);
-
-  const getLayoutDocument = useCallback(() => {
-    if (!fileId) return null;
-    const state = useStore.getState();
-    if (state.recognitionMode !== "whole_file") return null;
-    return buildLayoutDocumentFromRecognizedPages(
-      state.recognizedPages[fileId],
-    );
-  }, [fileId]);
-
-  return {
-    fileId,
-    getBulkText,
-    getLayoutDocument,
-    fileLabel: fileEntry?.name ?? translate("common.untitledFile"),
-    hasFile: fileId !== null,
-    recognitionMode,
-    hasBulkText,
-    hasLayoutDocument,
-  };
-}
-
 export function OcrTextPanel() {
   const t = useT();
   const fileId = useStore((s) => s.currentFileId);
   const recognitionMode = useStore((s) => s.recognitionMode);
-  const documentResults = useStore((s) => s.documentResults);
-  const articleOcrTexts = useStore((s) => s.articleOcrTexts);
+  const fileDocumentResult = useStore((s) =>
+    s.currentFileId ? s.documentResults[s.currentFileId] : undefined,
+  );
+  const fileArticleOcrTexts = useStore((s) =>
+    s.currentFileId ? s.articleOcrTexts[s.currentFileId] : undefined,
+  );
   const selectedArticleIds = useStore((s) => s.selectedArticleIds);
   const articles = useStore((s) => s.getDocumentState(fileId ?? "").articles);
-  const pageOcrTexts = useStore((s) => s.pageOcrTexts);
-  const recognizedPages = useStore((s) => s.recognizedPages);
-  const files = useStore((s) => s.files);
+  const filePageOcrTexts = useStore((s) =>
+    s.currentFileId ? s.pageOcrTexts[s.currentFileId] : undefined,
+  );
+  const fileRecognizedPages = useStore((s) =>
+    s.currentFileId ? s.recognizedPages[s.currentFileId] : undefined,
+  );
+  const fileEntry = useStore((s) =>
+    s.currentFileId
+      ? (s.files.find((f) => f.id === s.currentFileId) ?? null)
+      : null,
+  );
   const updateRecognizedPageText = useStore((s) => s.updateRecognizedPageText);
   const updateArticleOcrText = useStore((s) => s.updateArticleOcrText);
   const setDocumentResult = useStore((s) => s.setDocumentResult);
@@ -242,10 +146,6 @@ export function OcrTextPanel() {
 
   const proofread = useProofreadTrigger();
 
-  const fileEntry = useMemo(
-    () => files.find((f) => f.id === fileId) ?? null,
-    [files, fileId],
-  );
   const fileLabel = fileEntry?.name ?? t("common.untitledFile");
   const totalPages = fileEntry?.pdfTotal ?? 1;
   const currentPage = fileEntry?.currentPage ?? 1;
@@ -256,25 +156,23 @@ export function OcrTextPanel() {
     const id = selectedArticleIds[0]!;
     const article = articles.find((a) => a.id === id) ?? null;
     if (!article) return null;
-    const text = articleOcrTexts[fileId]?.[id] ?? "";
+    const text = fileArticleOcrTexts?.[id] ?? "";
     return { article, text };
-  }, [fileId, selectedArticleIds, articles, articleOcrTexts]);
+  }, [fileId, selectedArticleIds, articles, fileArticleOcrTexts]);
 
   const pinnedArticleId = pinnedArticle?.article.id ?? null;
 
   const articleText = pinnedArticle
     ? pinnedArticle.text
-    : fileId
-      ? (documentResults[fileId] ?? "")
-      : "";
+    : (fileDocumentResult ?? "");
   const pageText = fileId
-    ? (recognizedPages[fileId]?.[currentPage]?.text ??
-      pageOcrTexts[fileId]?.[currentPage] ??
+    ? (fileRecognizedPages?.[currentPage]?.text ??
+      filePageOcrTexts?.[currentPage] ??
       "")
     : "";
   const currentLayout =
     recognitionMode === "whole_file" && fileId
-      ? recognizedPages[fileId]?.[currentPage]?.layout
+      ? fileRecognizedPages?.[currentPage]?.layout
       : undefined;
   const hasLayout = !!currentLayout;
 
@@ -282,7 +180,46 @@ export function OcrTextPanel() {
   const hasText = text.length > 0;
   const hasContent = hasText || hasLayout;
 
-  const { getBulkText, hasBulkText, hasLayoutDocument } = useBulkOcrText();
+  const getBulkText = useCallback(() => {
+    if (!fileId) return "";
+    return selectBulkText(useStore.getState(), fileId);
+  }, [fileId]);
+
+  const hasBulkText = useMemo(() => {
+    if (!fileId) return false;
+    if (recognitionMode === "whole_file") {
+      if (hasRecognizedPageText(fileRecognizedPages)) return true;
+      return Object.values(filePageOcrTexts ?? {}).some((v) => v && v.length > 0);
+    }
+    if ((fileDocumentResult ?? "").length > 0) return true;
+    const texts = fileArticleOcrTexts ?? {};
+    return articles.some((a) => (texts[a.id] ?? "").length > 0);
+  }, [
+    fileId,
+    recognitionMode,
+    fileRecognizedPages,
+    filePageOcrTexts,
+    fileDocumentResult,
+    fileArticleOcrTexts,
+    articles,
+  ]);
+
+  const hasLayoutDocument = useMemo(() => {
+    if (!fileId || recognitionMode !== "whole_file") return false;
+    return Object.values(fileRecognizedPages ?? {}).some((p) => !!p.layout);
+  }, [fileId, recognitionMode, fileRecognizedPages]);
+
+  const exportFileIds = useMemo(() => (fileId ? [fileId] : []), [fileId]);
+  const closeExportDialog = useCallback(() => setExportOptions(null), []);
+  const closeReview = useCallback(() => setViewMode("preview"), []);
+  const previewSource = useMemo(() => {
+    const payload =
+      fileEntry?.kind === "image" || fileEntry?.payloadPage === currentPage
+        ? fileEntry?.payload
+        : undefined;
+    return payload;
+  }, [fileEntry?.kind, fileEntry?.payloadPage, fileEntry?.payload, currentPage]);
+
   const canExportLayoutPdf = isTauriRuntime();
 
   const [draft, setDraft] = useState(text);
@@ -712,7 +649,7 @@ export function OcrTextPanel() {
         {/* Bulk export stays available on a page with no text of its own, so
             the toolbar's presence no longer flickers with the content. A native
             toolbar dims its items; it does not vanish. */}
-        {(hasContent || hasBulkText || hasReview) && (
+        {(hasContent || hasBulkText || hasReview || (viewMode === "source" && !!fileId)) && (
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-0.5">
             {/* The toolbar's transient states are shown by the controls
                 themselves (a check, a spinner); this is their screen-reader
@@ -742,7 +679,7 @@ export function OcrTextPanel() {
               onClick={() => setViewMode("source")}
               title={t("ocr.sourceView")}
               aria-label={t("ocr.switchToSource")}
-              disabled={!hasText}
+              disabled={!hasText && viewMode !== "source"}
               className={`grid h-6 w-6 place-items-center rounded text-foreground-muted hover:bg-surface-2 hover:text-foreground disabled:cursor-default disabled:opacity-40 ${
                 viewMode === "source" ? "bg-surface-2 text-foreground" : ""
               }`}
@@ -857,10 +794,10 @@ export function OcrTextPanel() {
       {fileId && (
         <BatchExportDialog
           open={exportOptions !== null}
-          fileIds={[fileId]}
+          fileIds={exportFileIds}
           initialFormat={exportOptions ?? "docx"}
-          onClose={() => setExportOptions(null)}
-          onStarted={() => setExportOptions(null)}
+          onClose={closeExportDialog}
+          onStarted={closeExportDialog}
         />
       )}
 
@@ -876,7 +813,7 @@ export function OcrTextPanel() {
         </p>
       )}
 
-      {hasContent || hasReview ? (
+      {hasContent || hasReview || (viewMode === "source" && !!fileId) ? (
         viewMode === "blocks" && currentLayout && fileId ? (
           <LayoutBlockList
             key={`${fileId}:${currentPage}`}
@@ -897,10 +834,10 @@ export function OcrTextPanel() {
             fileId={fileId}
             targetKey={proofreadKey}
             review={proofreadReview}
-            onClose={() => setViewMode("preview")}
+            onClose={closeReview}
             onReProofread={runProofread}
           />
-        ) : viewMode === "source" && hasText ? (
+        ) : viewMode === "source" ? (
           <div className="flex min-h-0 flex-1 flex-col">
             {hasLayout && (
               <p className="mb-1 px-1.5 text-[10px] text-foreground-muted">
@@ -945,12 +882,7 @@ export function OcrTextPanel() {
               <OcrResultPreview
                 text={draft}
                 layout={currentLayout}
-                source={
-                  fileEntry?.kind === "image" ||
-                  fileEntry?.payloadPage === currentPage
-                    ? fileEntry?.payload
-                    : undefined
-                }
+                source={previewSource}
               />
             )}
           </div>

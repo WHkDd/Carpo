@@ -3,8 +3,12 @@ import { PanelLeft, ScanText, Square } from "lucide-react";
 import { useStore } from "@/store";
 import { useT } from "@/i18n";
 import { isImeCommit } from "@/lib/ime";
-import { useWholeFileOcrTrigger } from "@/hooks/useWholeFileOcrTrigger";
-import { formatPageRangeLabel, parsePageRangePlan } from "@/lib/page-range";
+import { appErrorMessage } from "@/lib/ipc-types";
+import {
+  formatPageRangeLabel,
+  PageRangeError,
+  parsePageRangePlan,
+} from "@/lib/page-range";
 import type { PageRangePlan } from "@/lib/page-range";
 
 export function Toolbar() {
@@ -19,8 +23,33 @@ export function Toolbar() {
   const manualDrawMode = useStore((s) => s.manualDrawMode);
   const toggleDrawMode = useStore((s) => s.toggleDrawMode);
   const setDrawMode = useStore((s) => s.setDrawMode);
+  const rangeInput = useStore((s) =>
+    s.currentFileId ? s.wholeFileRange[s.currentFileId] ?? "" : "",
+  );
 
-  const { state: triggerState } = useWholeFileOcrTrigger();
+  const totalPages = currentFile
+    ? currentFile.kind === "pdf"
+      ? Math.max(1, currentFile.pdfTotal ?? 1)
+      : 1
+    : 0;
+  const showRange = currentFile?.kind === "pdf" && totalPages > 1;
+  const rangeState = useMemo(() => {
+    if (!currentFile) return { plan: null, error: null };
+    try {
+      return {
+        plan: parsePageRangePlan(
+          currentFile.kind === "pdf" ? rangeInput : "",
+          totalPages,
+        ),
+        error: null,
+      };
+    } catch (e) {
+      return {
+        plan: null,
+        error: e instanceof PageRangeError ? e.message : appErrorMessage(e),
+      };
+    }
+  }, [currentFile, rangeInput, totalPages]);
 
   const groupedActive = recognitionMode === "grouped";
 
@@ -82,30 +111,27 @@ export function Toolbar() {
             </span>
           </button>
 
-          {recognitionMode === "whole_file" && triggerState.showRange && (
+          {recognitionMode === "whole_file" && showRange && (
             <>
               <div className="h-3 w-px bg-border" aria-hidden />
               <PageRangeChip
-                totalPages={triggerState.totalPages}
-                rangeInput={triggerState.rangeInput}
-                rangePlan={triggerState.rangePlan}
-                rangeError={triggerState.rangeError}
+                totalPages={totalPages}
+                rangeInput={rangeInput}
+                rangePlan={rangeState.plan}
+                rangeError={rangeState.error}
               />
             </>
           )}
 
-          {recognitionMode === "whole_file" &&
-            (triggerState.error || triggerState.rangeError) && (
-              <span
-                className="ml-1 max-w-[260px] truncate text-[11px] text-destructive"
-                role="alert"
-                title={
-                  triggerState.error ?? triggerState.rangeError ?? undefined
-                }
-              >
-                {triggerState.error ?? triggerState.rangeError}
-              </span>
-            )}
+          {recognitionMode === "whole_file" && rangeState.error && (
+            <span
+              className="ml-1 max-w-[260px] truncate text-[11px] text-destructive"
+              role="alert"
+              title={rangeState.error}
+            >
+              {rangeState.error}
+            </span>
+          )}
         </>
       )}
     </div>

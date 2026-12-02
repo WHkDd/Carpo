@@ -34,7 +34,7 @@ fi
 
 hdiutil detach "$MOUNT" -quiet
 
-FIXED="${DMG%.dmg}_fixed.dmg"
+FIXED="$WORK/fixed.dmg"
 hdiutil convert "$WRITABLE" -format UDZO -imagekey zlib-level=9 -o "$FIXED" -quiet
 mv "$FIXED" "$DMG"
 

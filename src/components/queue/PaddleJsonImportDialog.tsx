@@ -11,7 +11,6 @@ import {
 } from "lucide-react";
 import { appErrorMessage } from "@/lib/ipc-types";
 import {
-  analyzePaddleJson as ipcAnalyzePaddleJson,
   exportLayoutPdf as ipcExportLayoutPdf,
   exportReadingMarkdown as ipcExportReadingMarkdown,
   importPaddleJson as ipcImportPaddleJson,
@@ -25,6 +24,7 @@ import { DEFAULT_LAYOUT_PDF_EXPORT_OPTIONS } from "@/lib/layout-document";
 import { useStore } from "@/store";
 import { useDialogFocus } from "@/hooks/useDialogFocus";
 import { t as translate, useT } from "@/i18n";
+import { isImeCommit } from "@/lib/ime";
 import type { RecognizedPage } from "@/store/jobSlice";
 
 interface PaddleJsonImportDialogProps {
@@ -143,22 +143,29 @@ export function PaddleJsonImportDialog({
 
   // Initial focus, focus trap, and focus restore on close.
   const dialogRef = useRef<HTMLDivElement>(null);
+  const exportGenRef = useRef(0);
   const isOpen = open && path !== null;
+  const busy = exporting || state.status === "writing";
   useDialogFocus(isOpen, dialogRef);
+
+  const safeClose = useCallback(() => {
+    if (!busy) onClose();
+  }, [busy, onClose]);
 
   // Escape dismisses, like every other dialog in the app and every native
   // sheet. This one was the outlier.
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isImeCommit(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        safeClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isOpen, onClose]);
+  }, [isOpen, safeClose]);
 
   const currentFile = useStore((s) =>
     s.currentFileId
@@ -172,9 +179,11 @@ export function PaddleJsonImportDialog({
   const setCurrentPage = useStore((s) => s.setCurrentPage);
 
   useEffect(() => {
+    exportGenRef.current += 1;
     if (!open || !path) return;
     let cancelled = false;
     setState({ status: "loading" });
+    setExporting(false);
     setExportFeedback(null);
     setExportWarningsOpen(false);
     setExportFormat("pdf");
@@ -245,7 +254,8 @@ export function PaddleJsonImportDialog({
   /** One export path for both formats — they differ only in the save-dialog
    *  filter and which IPC command runs; both results share the same shape. */
   async function runExport(): Promise<void> {
-    if (state.status !== "ready" || !state.imported || !path) return;
+    if (exporting || state.status !== "ready" || !state.imported || !path) return;
+    const gen = exportGenRef.current;
     const spec = EXPORT_FORMATS[exportFormat];
     setExporting(true);
     setExportFeedback(null);
@@ -255,7 +265,7 @@ export function PaddleJsonImportDialog({
         defaultPath: defaultExportNameFromPath(path, spec.extension),
         filters: spec.filters,
       });
-      if (!targetPath) return;
+      if (!targetPath || exportGenRef.current !== gen) return;
       const req = {
         document: state.imported.document,
         targetPath,
@@ -265,6 +275,7 @@ export function PaddleJsonImportDialog({
         exportFormat === "pdf"
           ? await ipcExportLayoutPdf(req)
           : await ipcExportReadingMarkdown(req);
+      if (exportGenRef.current !== gen) return;
       setExportFeedback({
         kind: "success",
         summary: t("paddleJson.exportedSummary", {
@@ -275,6 +286,7 @@ export function PaddleJsonImportDialog({
         warnings: result.warnings,
       });
     } catch (e) {
+      if (exportGenRef.current !== gen) return;
       setExportFeedback({
         kind: "error",
         summary: t("ocr.exportFailed", { message: appErrorMessage(e) }),
@@ -282,7 +294,7 @@ export function PaddleJsonImportDialog({
         warnings: [],
       });
     } finally {
-      setExporting(false);
+      if (exportGenRef.current === gen) setExporting(false);
     }
   }
 
@@ -296,7 +308,7 @@ export function PaddleJsonImportDialog({
         role="presentation"
         // Black rather than foreground-derived — see SettingsDialog scrim.
         className="absolute inset-0 bg-black/35 dark:bg-black/55"
-        onClick={onClose}
+        onClick={safeClose}
       />
 
       <div
@@ -318,9 +330,10 @@ export function PaddleJsonImportDialog({
           </div>
           <button
             type="button"
-            onClick={onClose}
-aria-label={t("common.close")}
-            className="grid h-7 w-7 place-items-center rounded-md text-foreground-muted transition-colors hover:bg-surface-2 hover:text-foreground"
+            onClick={safeClose}
+            disabled={busy}
+            aria-label={t("common.close")}
+            className="grid h-7 w-7 place-items-center rounded-md text-foreground-muted transition-colors hover:bg-surface-2 hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -446,8 +459,9 @@ aria-label={t("common.close")}
               <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
-                  onClick={onClose}
-                  className="h-7 rounded px-3 text-[12px] text-foreground-muted hover:bg-surface hover:text-foreground"
+                  onClick={safeClose}
+                  disabled={busy}
+                  className="h-7 rounded px-3 text-[12px] text-foreground-muted hover:bg-surface hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
                 >
                   {t("common.cancel")}
                 </button>
@@ -731,10 +745,5 @@ export function usePaddleJsonImportFlow() {
 
   const close = useCallback(() => setPath(null), []);
 
-  // `ipcAnalyzePaddleJson` isn't actually called from the flow — the
-  // dialog uses `importPaddleJson` directly because it always needs the
-  // full payload anyway. We re-export the symbol so the queue panel can
-  // ergonomically lazy-call analyze in the future (e.g. for a quick
-  // "compatibility check" without staging an import).
-  return { path, open, close, analyze: ipcAnalyzePaddleJson };
+  return { path, open, close };
 }

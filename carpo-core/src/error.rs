@@ -1,7 +1,6 @@
 use serde::Serialize;
 use thiserror::Error;
 
-#[allow(dead_code)]
 #[derive(Debug, Error, Serialize)]
 #[serde(tag = "kind", content = "data")]
 pub enum AppError {
@@ -46,7 +45,6 @@ pub enum AppError {
 pub type AppResult<T> = Result<T, AppError>;
 
 impl AppError {
-    #[allow(dead_code)] // wired into recognize_with_retry; the chain leaves cfg(test) only in T5.4.
     pub fn is_retryable(&self) -> bool {
         match self {
             AppError::Ocr { retryable, .. } => *retryable,

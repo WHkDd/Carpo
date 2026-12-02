@@ -222,15 +222,28 @@ fn is_internal_v4(addr: Ipv4Addr) -> bool {
 }
 
 fn is_internal_v6(addr: Ipv6Addr) -> bool {
-    if let Some(v4) = addr.to_ipv4_mapped() {
+    if let Some(v4) = addr.to_ipv4_mapped().or_else(|| addr.to_ipv4()) {
         return is_internal_v4(v4);
     }
     let segments = addr.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the
+    // final 32 bits; inspect that embedded target too.
+    if segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0
+    {
+        let embedded = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
+        return is_internal_v4(embedded);
+    }
     addr.is_loopback()
         || addr.is_unspecified()
         || addr.is_multicast()
         || segments[0] & 0xfe00 == 0xfc00 // fc00::/7 unique local
         || segments[0] & 0xffc0 == 0xfe80 // fe80::/10 link local
+        || segments[0] & 0xffc0 == 0xfec0 // fec0::/10 deprecated site-local
         || (segments[0] == 0x2001 && segments[1] == 0x0db8) // documentation
 }
 

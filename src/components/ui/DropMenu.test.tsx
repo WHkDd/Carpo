@@ -204,7 +204,7 @@ describe("computeMenuPosition — pure placement arithmetic", () => {
     });
     expect(pos.placement).toBe("bottom");
     expect(pos.top).toBe(54);
-    expect(pos.maxHeight).toBe(714);
+    expect(pos.maxHeight).toBe(706);
   });
 
   it("takes the larger side and caps the height when it fits neither", () => {
@@ -217,7 +217,7 @@ describe("computeMenuPosition — pure placement arithmetic", () => {
     });
     expect(pos.placement).toBe("bottom");
     expect(pos.top).toBe(334);
-    expect(pos.maxHeight).toBe(434);
+    expect(pos.maxHeight).toBe(426);
   });
 
   it("recomputes after the menu grows asynchronously", () => {

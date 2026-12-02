@@ -30,11 +30,16 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
+use super::openai::{is_transient_body_error, is_transient_send_error};
+use super::paddle::{
+    fetch_result_body, http_retryable, paddle_err, race_cancel, truncate, Envelope, ResultUrl,
+    SubmitData, DEFAULT_JOB_URL, DEFAULT_MODEL, MAX_CONSECUTIVE_POLL_FAILURES,
+};
 use crate::config::PaddleDocumentOptions;
 use crate::error::{AppError, AppResult};
 use crate::ocr::paddle_json::{self, LayoutPage};
 
-const PROVIDER: &str = "paddleocr";
+const PROVIDER_PREFIX: &str = "paddleocr/document";
 
 /// One requested page's recognized text. `page` is the **original PDF
 /// page number** (1-based), regardless of how many pages were actually
@@ -51,40 +56,6 @@ pub struct DocPageResult {
 /// usually equal to `requested_pages.len()` but the API is authoritative.
 pub type ProgressFn<'a> = &'a mut (dyn FnMut(u32, u32) + Send);
 
-/// `data` is `Option` because Baidu's error responses (e.g. `10010` "queue
-/// full") sometimes omit it or send `null` — with a required `T` those
-/// responses fail JSON deserialization *before* we get a chance to read
-/// `code`, turning a retryable API error into an opaque non-retryable
-/// "parse: ..." error.
-#[derive(Deserialize)]
-struct Envelope<T> {
-    #[serde(default)]
-    code: i32,
-    #[serde(default)]
-    msg: Option<String>,
-    data: Option<T>,
-}
-
-impl<T> Envelope<T> {
-    fn into_data(self, stage: &str) -> AppResult<T> {
-        if self.code != 0 {
-            return Err(ocr_err(
-                stage,
-                format!("code {} {}", self.code, self.msg.unwrap_or_default()),
-                is_api_code_retryable(self.code),
-            ));
-        }
-        self.data
-            .ok_or_else(|| ocr_err(stage, "response missing data", false))
-    }
-}
-
-#[derive(Deserialize)]
-struct SubmitData {
-    #[serde(rename = "jobId")]
-    job_id: String,
-}
-
 #[derive(Deserialize)]
 struct PollData {
     state: String,
@@ -97,12 +68,6 @@ struct PollData {
 }
 
 #[derive(Deserialize, Default)]
-struct ResultUrl {
-    #[serde(rename = "jsonUrl", default)]
-    json_url: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
 struct ExtractProgress {
     #[serde(rename = "extractedPages", default)]
     extracted_pages: Option<u32>,
@@ -110,24 +75,8 @@ struct ExtractProgress {
     total_pages: Option<u32>,
 }
 
-fn is_api_code_retryable(code: i32) -> bool {
-    matches!(code, 500 | 10010)
-}
-
-fn http_retryable(status: reqwest::StatusCode) -> bool {
-    status.as_u16() == 429 || status.is_server_error()
-}
-
 fn ocr_err(stage: &str, msg: impl Into<String>, retryable: bool) -> AppError {
-    AppError::Ocr {
-        provider: format!("{PROVIDER}/document/{stage}"),
-        message: msg.into(),
-        retryable,
-    }
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
+    paddle_err(PROVIDER_PREFIX, stage, msg, retryable)
 }
 
 /// Build the optional payload used by Paddle's document-level OCR endpoint.
@@ -231,6 +180,85 @@ pub async fn recognize_document(
     cancel: &CancellationToken,
     on_progress: ProgressFn<'_>,
 ) -> AppResult<Vec<DocPageResult>> {
+    recognize_document_inner(
+        client,
+        job_url,
+        token,
+        model,
+        file_path,
+        file_mime,
+        file_name,
+        page_ranges,
+        optional_payload,
+        requested_pages,
+        poll_interval,
+        poll_timeout,
+        cancel,
+        on_progress,
+        false,
+    )
+    .await
+}
+
+/// Same as [`recognize_document`], but wraps `submit` and `fetch_jsonl` in the
+/// shared transient retry schedule (while keeping `poll`'s 5-failure tolerance)
+/// so a single `10010` / 429 / 5xx blip never aborts a multi-page document job
+/// and a result-download blip never resubmits an already-finished job.
+#[allow(clippy::too_many_arguments)]
+pub async fn recognize_document_with_retry(
+    client: &reqwest::Client,
+    job_url: &str,
+    token: &str,
+    model: &str,
+    file_path: PathBuf,
+    file_mime: &str,
+    file_name: &str,
+    page_ranges: Option<String>,
+    optional_payload: serde_json::Value,
+    requested_pages: Vec<u32>,
+    poll_interval: Duration,
+    poll_timeout: Duration,
+    cancel: &CancellationToken,
+    on_progress: ProgressFn<'_>,
+) -> AppResult<Vec<DocPageResult>> {
+    recognize_document_inner(
+        client,
+        job_url,
+        token,
+        model,
+        file_path,
+        file_mime,
+        file_name,
+        page_ranges,
+        optional_payload,
+        requested_pages,
+        poll_interval,
+        poll_timeout,
+        cancel,
+        on_progress,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recognize_document_inner(
+    client: &reqwest::Client,
+    job_url: &str,
+    token: &str,
+    model: &str,
+    file_path: PathBuf,
+    file_mime: &str,
+    file_name: &str,
+    page_ranges: Option<String>,
+    optional_payload: serde_json::Value,
+    requested_pages: Vec<u32>,
+    poll_interval: Duration,
+    poll_timeout: Duration,
+    cancel: &CancellationToken,
+    on_progress: ProgressFn<'_>,
+    retry_transient: bool,
+) -> AppResult<Vec<DocPageResult>> {
     if token.is_empty() {
         return Err(AppError::Config(
             crate::tr!(
@@ -249,24 +277,64 @@ pub async fn recognize_document(
             .into(),
         ));
     }
-    let job_url = job_url.trim_end_matches('/');
+    let job_url = if job_url.is_empty() {
+        DEFAULT_JOB_URL
+    } else {
+        job_url.trim_end_matches('/')
+    };
+    let model = if model.is_empty() {
+        DEFAULT_MODEL
+    } else {
+        model
+    };
 
-    let file_bytes = tokio::fs::read(&file_path)
-        .await
-        .map_err(|e| AppError::Internal(format!("read {}: {e}", file_path.display())))?;
-
-    let job_id = submit(
-        client,
-        job_url,
-        token,
-        model,
-        file_bytes,
-        file_mime,
-        file_name,
-        page_ranges.as_deref(),
-        &optional_payload,
-    )
+    let file_bytes = race_cancel(cancel, "paddle document read", async {
+        tokio::fs::read(&file_path)
+            .await
+            .map_err(|e| AppError::Internal(format!("read {}: {e}", file_path.display())))
+    })
     .await?;
+
+    let job_id = if retry_transient {
+        super::with_retry_t(
+            || {
+                race_cancel(
+                    cancel,
+                    "paddle document submit",
+                    submit(
+                        client,
+                        job_url,
+                        token,
+                        model,
+                        file_bytes.clone(),
+                        file_mime,
+                        file_name,
+                        page_ranges.as_deref(),
+                        &optional_payload,
+                    ),
+                )
+            },
+            cancel,
+        )
+        .await?
+    } else {
+        race_cancel(
+            cancel,
+            "paddle document submit",
+            submit(
+                client,
+                job_url,
+                token,
+                model,
+                file_bytes,
+                file_mime,
+                file_name,
+                page_ranges.as_deref(),
+                &optional_payload,
+            ),
+        )
+        .await?
+    };
 
     let json_url = poll(
         client,
@@ -280,7 +348,11 @@ pub async fn recognize_document(
     )
     .await?;
 
-    let pages = fetch_jsonl(client, &json_url).await?;
+    let pages = if retry_transient {
+        super::with_retry_t(|| fetch_jsonl(client, &json_url, cancel), cancel).await?
+    } else {
+        fetch_jsonl(client, &json_url, cancel).await?
+    };
     map_jsonl_pages_to_requested(pages, &requested_pages)
 }
 
@@ -328,7 +400,7 @@ async fn submit(
             ocr_err(
                 "submit",
                 format!("network: {e}"),
-                e.is_timeout() || e.is_connect(),
+                is_transient_send_error(&e),
             )
         })?;
 
@@ -342,11 +414,14 @@ async fn submit(
         ));
     }
 
-    let env: Envelope<SubmitData> = resp
-        .json()
-        .await
-        .map_err(|e| ocr_err("submit", format!("parse: {e}"), false))?;
-    Ok(env.into_data("submit")?.job_id)
+    let env: Envelope<SubmitData> = resp.json().await.map_err(|e| {
+        ocr_err(
+            "submit",
+            format!("parse: {e}"),
+            is_transient_body_error(&e),
+        )
+    })?;
+    Ok(env.into_data(PROVIDER_PREFIX, "submit")?.job_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -360,12 +435,6 @@ async fn poll(
     cancel: &CancellationToken,
     on_progress: ProgressFn<'_>,
 ) -> AppResult<String> {
-    // A document job can run for many minutes server-side; a single dropped
-    // connection or transient 5xx on one poll shouldn't discard all that
-    // progress. Tolerate a handful of consecutive transient failures before
-    // giving up — the job is still alive on Paddle's side either way.
-    const MAX_CONSECUTIVE_TRANSIENT_FAILURES: u32 = 5;
-
     let url = format!("{job_url}/{job_id}");
     let start = Instant::now();
     let auth = format!("Bearer {token}");
@@ -378,7 +447,7 @@ async fn poll(
             return Err(ocr_err("poll", "timeout waiting for job to finish", false));
         }
 
-        match poll_once(client, &url, &auth).await {
+        match race_cancel(cancel, "paddle document poll", poll_once(client, &url, &auth)).await {
             Ok((progress, PollOutcome::Pending)) => {
                 consecutive_failures = 0;
                 if let Some((done, total)) = progress {
@@ -396,7 +465,7 @@ async fn poll(
             }
             Err(e) if e.is_retryable() => {
                 consecutive_failures += 1;
-                if consecutive_failures >= MAX_CONSECUTIVE_TRANSIENT_FAILURES {
+                if consecutive_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
                     return Err(e);
                 }
             }
@@ -404,10 +473,11 @@ async fn poll(
         }
 
         tokio::select! {
-            _ = tokio::time::sleep(interval) => {}
+            biased;
             _ = cancel.cancelled() => {
                 return Err(AppError::Cancelled("paddle document poll".into()));
             }
+            _ = tokio::time::sleep(interval) => {}
         }
     }
 }
@@ -432,7 +502,7 @@ async fn poll_once(
             ocr_err(
                 "poll",
                 format!("network: {e}"),
-                e.is_timeout() || e.is_connect(),
+                is_transient_send_error(&e),
             )
         })?;
     let status = resp.status();
@@ -443,11 +513,14 @@ async fn poll_once(
             http_retryable(status),
         ));
     }
-    let env: Envelope<PollData> = resp
-        .json()
-        .await
-        .map_err(|e| ocr_err("poll", format!("parse: {e}"), false))?;
-    let data = env.into_data("poll")?;
+    let env: Envelope<PollData> = resp.json().await.map_err(|e| {
+        ocr_err(
+            "poll",
+            format!("parse: {e}"),
+            is_transient_body_error(&e),
+        )
+    })?;
+    let data = env.into_data(PROVIDER_PREFIX, "poll")?;
 
     let progress = data.extract_progress.as_ref().and_then(|progress| {
         match (progress.extracted_pages, progress.total_pages) {
@@ -473,26 +546,9 @@ async fn poll_once(
 async fn fetch_jsonl(
     client: &reqwest::Client,
     json_url: &str,
+    cancel: &CancellationToken,
 ) -> AppResult<Vec<serde_json::Value>> {
-    let resp = client.get(json_url).send().await.map_err(|e| {
-        ocr_err(
-            "result",
-            format!("network: {e}"),
-            e.is_timeout() || e.is_connect(),
-        )
-    })?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(ocr_err(
-            "result",
-            format!("HTTP {status}"),
-            http_retryable(status),
-        ));
-    }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| ocr_err("result", format!("body: {e}"), false))?;
+    let body = fetch_result_body(client, json_url, PROVIDER_PREFIX, cancel).await?;
 
     let mut pages: Vec<serde_json::Value> = Vec::new();
     for line in body.lines() {
@@ -854,5 +910,111 @@ mod tests {
             AppError::Ocr { message, .. } => assert!(message.contains("code 10010")),
             other => panic!("expected Ocr, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn recognize_document_with_retry_recovers_from_transient_10010() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let json_url = format!("{base}/recovered.jsonl");
+
+        Mock::given(method("POST"))
+            .and(path("/api/v2/ocr/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 10010, "msg": "queue full"
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/ocr/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0, "data": { "jobId": "doc-retry-ok" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/ocr/jobs/doc-retry-ok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0,
+                "data": { "state": "done", "resultUrl": { "jsonUrl": json_url } }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/recovered.jsonl"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                json!({ "result": { "layoutParsingResults": [{ "markdown": { "text": "ok" } }] } }).to_string(),
+            ))
+            .mount(&server)
+            .await;
+
+        let pdf = write_temp_pdf(b"%PDF-1.4");
+        let cancel = never_cancelled();
+        let mut on_progress = |_: u32, _: u32| {};
+        let pages = recognize_document_with_retry(
+            &reqwest::Client::new(),
+            &format!("{base}/api/v2/ocr/jobs"),
+            "tk",
+            "",
+            pdf.path().to_path_buf(),
+            "application/pdf",
+            "x.pdf",
+            None,
+            default_payload(),
+            vec![1],
+            FAST_POLL,
+            POLL_CAP,
+            &cancel,
+            &mut on_progress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].text, "ok");
+    }
+
+    #[tokio::test]
+    async fn cancellation_short_circuits_in_flight_submit() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/ocr/jobs"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(30))
+                    .set_body_json(json!({ "code": 0, "data": { "jobId": "late" } })),
+            )
+            .mount(&server)
+            .await;
+
+        let pdf = write_temp_pdf(b"%PDF-1.4");
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_clone.cancel();
+        });
+        let mut on_progress = |_: u32, _: u32| {};
+        let started = Instant::now();
+        let err = recognize_document(
+            &reqwest::Client::new(),
+            &format!("{}/api/v2/ocr/jobs", server.uri()),
+            "tk",
+            "",
+            pdf.path().to_path_buf(),
+            "application/pdf",
+            "x.pdf",
+            None,
+            default_payload(),
+            vec![1],
+            FAST_POLL,
+            POLL_CAP,
+            &cancel,
+            &mut on_progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Cancelled(_)));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

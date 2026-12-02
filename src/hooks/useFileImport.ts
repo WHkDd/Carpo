@@ -102,7 +102,7 @@ export function useFileImport() {
       let okCount = 0;
       // A failure already wrote its reason into the pill; the success line
       // must not wipe it out when only some of the batch failed.
-      let anyFailed = false;
+      let lastFailureMessage: string | null = null;
       for (const path of accepted) {
         const name = basename(path);
         const ext = extensionOf(name);
@@ -117,8 +117,8 @@ export function useFileImport() {
         } catch (err) {
           const message = appErrorMessage(err);
           void logError(`${kind} import failed: ${path}: ${message}`);
-          anyFailed = true;
-          setStatusText(t("import.loadFailed", { name }));
+          lastFailureMessage = t("import.loadFailed", { name });
+          setStatusText(lastFailureMessage);
           // Queue it anyway, carrying the reason. Dropping the entry here used
           // to make a failed import indistinguishable from one that never
           // happened: `statusText` is written but rendered nowhere, so the file
@@ -192,11 +192,14 @@ export function useFileImport() {
         };
       }
 
-      // Rejections outrank the success line: the successes are visible in the
-      // queue, the rejections are only visible here.
+      // Rejections outrank the success line, but never silently overwrite a
+      // real load failure — keep both visible when a mixed drop hits both.
       if (rejected.length > 0) {
-        setStatusText(rejectionMessage(rejected, accepted.length));
-      } else if (okCount > 0 && !anyFailed) {
+        const rejMsg = rejectionMessage(rejected, accepted.length);
+        setStatusText(
+          lastFailureMessage ? `${lastFailureMessage} · ${rejMsg}` : rejMsg
+        );
+      } else if (okCount > 0 && !lastFailureMessage) {
         // Success is visible in the queue itself; the status pill stays quiet
         // so only problems ever appear there.
         setStatusText("");
@@ -228,7 +231,7 @@ export function useFileImport() {
       );
 
       let okCount = 0;
-      let anyFailed = false;
+      let lastFailureMessage: string | null = null;
       for (const file of accepted) {
         const ext = extensionOf(file.name);
         const kind = classify(ext);
@@ -251,8 +254,8 @@ export function useFileImport() {
         } catch (err) {
           const message = appErrorMessage(err);
           void logError(`${kind} upload failed: ${file.name}: ${message}`);
-          anyFailed = true;
-          setStatusText(t("import.uploadFailed", { name: file.name }));
+          lastFailureMessage = t("import.uploadFailed", { name: file.name });
+          setStatusText(lastFailureMessage);
           // Same reasoning as the desktop path: surface the failure in the
           // queue rather than dropping it silently.
           addFile({
@@ -327,13 +330,14 @@ export function useFileImport() {
       }
 
       if (rejected.length > 0) {
-        setStatusText(
-          rejectionMessage(
-            rejected.map((file) => file.name),
-            accepted.length
-          )
+        const rejMsg = rejectionMessage(
+          rejected.map((file) => file.name),
+          accepted.length
         );
-      } else if (okCount > 0 && !anyFailed) {
+        setStatusText(
+          lastFailureMessage ? `${lastFailureMessage} · ${rejMsg}` : rejMsg
+        );
+      } else if (okCount > 0 && !lastFailureMessage) {
         // Success is visible in the queue itself; the status pill stays quiet
         // so only problems ever appear there.
         setStatusText("");
@@ -349,14 +353,23 @@ export function useFileImport() {
       input.multiple = true;
       input.accept = BROWSER_ACCEPT;
       input.style.display = "none";
+      let cleanupTimer = 0;
+      const cleanup = () => {
+        if (cleanupTimer) {
+          window.clearTimeout(cleanupTimer);
+          cleanupTimer = 0;
+        }
+        input.remove();
+      };
       input.onchange = () => {
         const files = Array.from(input.files ?? []);
-        input.remove();
+        cleanup();
         void importFiles(files);
       };
+      input.addEventListener("cancel", cleanup, { once: true });
       document.body.appendChild(input);
       input.click();
-      window.setTimeout(() => input.remove(), 60_000);
+      cleanupTimer = window.setTimeout(cleanup, 60_000);
       return;
     }
     const supported = await getSupported();
@@ -475,7 +488,9 @@ export function useFileImport() {
       } else {
         unlisten = fn;
       }
-    })();
+    })().catch((err) => {
+      void logError(`drag-drop listener failed: ${appErrorMessage(err)}`);
+    });
 
     return () => {
       cancelled = true;

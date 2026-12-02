@@ -161,6 +161,16 @@ describe("agent review safety", () => {
           stem: undefined,
           format: "layout-pdf",
           document: { source: "paddle", pages: [layout] },
+          options: expect.objectContaining({
+            parts: [
+              {
+                name: "scan.png",
+                document: { source: "paddle", pages: [layout] },
+                sourceImages: {},
+                articles: [],
+              },
+            ],
+          }),
         },
       });
       await request("POST", "/v1/files/f/units/page:1/review", {

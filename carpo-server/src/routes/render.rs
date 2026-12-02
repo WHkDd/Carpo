@@ -9,19 +9,14 @@ use axum::{
 };
 use carpo_core::{
     error::AppError,
+    image::pack_binary_image,
     jobs::grouped::FileKind,
-    pdf::{clamp_preview_dimensions, encode_preview_jpeg},
+    pdf::{clamp_preview_dimensions, encode_preview_jpeg, PdfInfoData},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{app_state::ServerState, error::ServerResult};
-
-#[derive(Debug, Serialize)]
-pub struct PdfInfo {
-    pub page_count: u32,
-    pub title: Option<String>,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct RenderQuery {
@@ -32,16 +27,13 @@ pub struct RenderQuery {
 pub async fn pdf_info(
     State(state): State<ServerState>,
     Path(file_id): Path<Uuid>,
-) -> ServerResult<Json<PdfInfo>> {
+) -> ServerResult<Json<PdfInfoData>> {
     let record = file_record(&state, file_id)?;
     if record.kind != FileKind::Pdf {
         return Err(AppError::Pdf("file is not a PDF".into()).into());
     }
     let info = state.core.pdf.info(record.path).await?;
-    Ok(Json(PdfInfo {
-        page_count: info.page_count,
-        title: info.title,
-    }))
+    Ok(Json(info))
 }
 
 pub async fn render_page(
@@ -56,18 +48,18 @@ pub async fn render_page(
     let dpi = query.dpi.unwrap_or(150);
     let _purpose = query.purpose.as_deref().unwrap_or("preview");
     let rendered = state.core.pdf.render_png(record.path, page, dpi).await?;
-    Ok(binary_image_response(pack_image(
+    Ok(binary_image_response(pack_binary_image(
         rendered.width,
         rendered.height,
-        rendered.bytes,
+        &rendered.bytes,
     )))
 }
 
 pub async fn raster(
-    State(_state): State<ServerState>,
-    Path(_file_id): Path<Uuid>,
+    State(state): State<ServerState>,
+    Path(file_id): Path<Uuid>,
 ) -> ServerResult<Response> {
-    let record = file_record(&_state, _file_id)?;
+    let record = file_record(&state, file_id)?;
     if record.kind != FileKind::Image {
         return Err(AppError::Image("file is not a raster image".into()).into());
     }
@@ -83,21 +75,15 @@ pub async fn raster(
         tokio::task::spawn_blocking(move || encode_preview_jpeg(clamp_preview_dimensions(img)))
             .await
             .map_err(|e| AppError::Internal(format!("blocking join: {e}")))??;
-    Ok(binary_image_response(pack_image(width, height, bytes)))
+    Ok(binary_image_response(pack_binary_image(
+        width, height, &bytes,
+    )))
 }
 
 fn file_record(state: &ServerState, file_id: Uuid) -> ServerResult<crate::app_state::FileRecord> {
     state
         .file(file_id)
         .ok_or_else(|| AppError::FileNotFound(file_id.to_string()).into())
-}
-
-fn pack_image(width: u32, height: u32, bytes: Vec<u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + bytes.len());
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&bytes);
-    out
 }
 
 fn binary_image_response(bytes: Vec<u8>) -> Response {

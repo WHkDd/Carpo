@@ -1,4 +1,4 @@
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useStore } from "@/store";
 import { batchBusyFileId, selectJobStartBlocked } from "@/store/jobSlice";
 import { useT } from "@/i18n";
@@ -7,6 +7,7 @@ import {
   OCR_PANEL_MIN_HEIGHT,
   RAIL_MIN_WIDTH,
 } from "@/store/uiSlice";
+import { useElementSize } from "@/hooks/useElementSize";
 import { MetadataInline } from "@/components/structure/MetadataInline";
 import { BlockOpsPanel } from "@/components/structure/BlockOpsPanel";
 import { ArticleList } from "@/components/structure/ArticleList";
@@ -37,6 +38,9 @@ function RailResizeHandle({ maxWidth }: StructureRailProps) {
   const railWidth = useStore((s) => s.railWidth);
   const setRailWidth = useStore((s) => s.setRailWidth);
 
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => dragCleanupRef.current?.(), []);
+
   const clamp = useCallback(
     (width: number) => Math.min(maxWidth, Math.max(RAIL_MIN_WIDTH, width)),
     [maxWidth]
@@ -45,6 +49,7 @@ function RailResizeHandle({ maxWidth }: StructureRailProps) {
   const onDrag = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       e.preventDefault();
+      dragCleanupRef.current?.();
       const startX = e.clientX;
       const startWidth = useStore.getState().railWidth;
       document.body.style.cursor = "col-resize";
@@ -54,14 +59,20 @@ function RailResizeHandle({ maxWidth }: StructureRailProps) {
         // Dragging the left edge leftwards widens the rail.
         setRailWidth(clamp(startWidth - (ev.clientX - startX)));
       };
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointerup", cleanup);
+        window.removeEventListener("pointercancel", cleanup);
+        window.removeEventListener("blur", cleanup);
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
+        if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
       };
+      dragCleanupRef.current = cleanup;
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointerup", cleanup);
+      window.addEventListener("pointercancel", cleanup);
+      window.addEventListener("blur", cleanup);
     },
     [clamp, setRailWidth]
   );
@@ -110,6 +121,9 @@ function GroupedRail({ maxWidth }: StructureRailProps) {
   const ocrPanelHeight = useStore((s) => s.ocrPanelHeight);
   const setOcrPanelHeight = useStore((s) => s.setOcrPanelHeight);
   const asideRef = useRef<HTMLElement>(null);
+  const { height: asideHeight } = useElementSize(asideRef);
+  const dividerCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => dividerCleanupRef.current?.(), []);
   const fileId = useStore((s) => s.currentFileId) ?? "";
   const hasFile = fileId !== "";
   // One shared gate for all three job entry points, so the proofread button
@@ -125,9 +139,10 @@ function GroupedRail({ maxWidth }: StructureRailProps) {
   const onDividerDrag = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       e.preventDefault();
+      dividerCleanupRef.current?.();
       const startY = e.clientY;
       const startHeight = useStore.getState().ocrPanelHeight;
-      const railH = asideRef.current?.getBoundingClientRect().height ?? 800;
+      const railH = asideRef.current?.getBoundingClientRect().height || 800;
       const maxH = Math.max(
         OCR_PANEL_MIN_HEIGHT,
         railH - OCR_PANEL_MAX_RESERVE
@@ -143,22 +158,27 @@ function GroupedRail({ maxWidth }: StructureRailProps) {
         );
         setOcrPanelHeight(next);
       };
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointerup", cleanup);
+        window.removeEventListener("pointercancel", cleanup);
+        window.removeEventListener("blur", cleanup);
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
+        if (dividerCleanupRef.current === cleanup) dividerCleanupRef.current = null;
       };
+      dividerCleanupRef.current = cleanup;
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointerup", cleanup);
+      window.addEventListener("pointercancel", cleanup);
+      window.addEventListener("blur", cleanup);
     },
     [setOcrPanelHeight]
   );
 
   const maxPanelHeight = Math.max(
     OCR_PANEL_MIN_HEIGHT,
-    (asideRef.current?.getBoundingClientRect().height ?? 800) -
-      OCR_PANEL_MAX_RESERVE
+    (asideHeight > 0 ? asideHeight : 800) - OCR_PANEL_MAX_RESERVE
   );
 
   // A separator that can only be dragged is a mouse-only control. Arrow keys

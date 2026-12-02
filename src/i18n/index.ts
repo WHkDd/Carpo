@@ -85,8 +85,4 @@ export function useT(): typeof t {
   return t;
 }
 
-export function useLanguage(): Language {
-  return useSyncExternalStore(subscribe, getLanguage, getLanguage);
-}
-
 export type { MessageKey };

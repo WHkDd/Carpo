@@ -19,6 +19,8 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useProofreadTrigger } from "./useProofreadTrigger";
 import { useStore } from "@/store";
+import { getSecret, startProofread } from "@/lib/tauri";
+import { confirmDestructive } from "@/lib/confirm";
 
 vi.mock("@/lib/tauri", () => ({
   getSecret: vi.fn(async () => true),
@@ -53,8 +55,13 @@ vi.mock("@/lib/desktop", () => ({
 }));
 
 beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(getSecret).mockResolvedValue(true);
+  vi.mocked(startProofread).mockResolvedValue({ job_id: "job-1" });
+  vi.mocked(confirmDestructive).mockResolvedValue(true);
   const state = useStore.getState();
   [...state.files].forEach((file) => state.removeFile(file.id));
+  useStore.setState({ jobStartClaim: null, activeJob: null });
 });
 
 describe("useProofreadTrigger against the real store", () => {
@@ -87,5 +94,71 @@ describe("useProofreadTrigger against the real store", () => {
     expect(result.current.state.hasCurrentTarget).toBe(true);
     rerender();
     expect(result.current.state.hasCurrentTarget).toBe(true);
+  });
+
+  it("catches getSecret rejections into state.error and releases the job claim", async () => {
+    vi.mocked(getSecret).mockRejectedValueOnce(new Error("keychain locked"));
+    act(() => {
+      useStore.getState().addFile({
+        id: "f1",
+        path: "/tmp/a.png",
+        name: "a.png",
+        ext: "png",
+        kind: "image",
+      });
+      useStore.getState().setRecognitionMode("whole_file");
+      useStore.getState().setPageOcrTexts("f1", { 1: "本埠新聞" });
+    });
+    const { result } = renderHook(() => useProofreadTrigger());
+    await act(async () => {
+      await result.current.triggerCurrent();
+    });
+    expect(result.current.state.error).toContain("keychain locked");
+    expect(useStore.getState().jobStartClaim).toBeNull();
+    expect(startProofread).not.toHaveBeenCalled();
+  });
+
+  it("aborts cleanly when the file is removed while awaiting confirmDestructive", async () => {
+    let answerConfirm: (ok: boolean) => void = () => {};
+    vi.mocked(confirmDestructive).mockReturnValueOnce(
+      new Promise((resolve) => {
+        answerConfirm = resolve;
+      })
+    );
+    act(() => {
+      useStore.getState().addFile({
+        id: "f1",
+        path: "/tmp/a.png",
+        name: "a.png",
+        ext: "png",
+        kind: "image",
+      });
+      useStore.getState().setRecognitionMode("whole_file");
+      useStore.getState().setPageOcrTexts("f1", { 1: "本埠新聞" });
+      useStore.getState().setProofreadReviews("f1", {
+        "page:1": {
+          target: { mode: "whole_file", page: 1 },
+          baseText: "本埠新聞",
+          suggestions: [],
+          model: "gpt-4o",
+          discarded: 0,
+          status: "pending",
+          createdAt: 1,
+        },
+      });
+    });
+    const { result } = renderHook(() => useProofreadTrigger());
+    let pending: Promise<void> | undefined;
+    await act(async () => {
+      pending = result.current.triggerCurrent();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      useStore.getState().removeFile("f1");
+      answerConfirm(true);
+      await pending;
+    });
+    expect(startProofread).not.toHaveBeenCalled();
+    expect(useStore.getState().jobStartClaim).toBeNull();
   });
 });

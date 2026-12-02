@@ -120,6 +120,7 @@ export function StatusBar({ canvasRef }: StatusBarProps) {
   });
 
   const [draftZoom, setDraftZoom] = useState<string>(String(zoomPercent));
+  const cancelZoomCommitRef = useRef(false);
 
   useEffect(() => {
     setDraftZoom(String(zoomPercent));
@@ -137,6 +138,11 @@ export function StatusBar({ canvasRef }: StatusBarProps) {
     presence[PROVIDER_SECRET_KEY[p]] === false;
 
   const commitDraft = () => {
+    if (cancelZoomCommitRef.current) {
+      cancelZoomCommitRef.current = false;
+      setDraftZoom(String(zoomPercent));
+      return;
+    }
     const cleaned = draftZoom.replace(/[^\d]/g, "");
     if (cleaned.length === 0) {
       setDraftZoom(String(zoomPercent));
@@ -260,6 +266,8 @@ export function StatusBar({ canvasRef }: StatusBarProps) {
               if (e.key === "Enter") {
                 e.currentTarget.blur();
               } else if (e.key === "Escape") {
+                e.preventDefault();
+                cancelZoomCommitRef.current = true;
                 setDraftZoom(String(zoomPercent));
                 e.currentTarget.blur();
               }

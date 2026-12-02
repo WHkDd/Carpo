@@ -154,6 +154,40 @@ describe("ProofreadReviewPanel — verdicts", () => {
     fireEvent.keyDown(input, { key: "a" });
     expect(setSuggestionVerdict).not.toHaveBeenCalled();
   });
+
+  it("blocks verdict shortcuts and row verdict buttons when applied or stale", () => {
+    state.recognizedPages = {
+      "file-1": { 1: { text: "本埠新聞，已於昨日到達。" } },
+    };
+    renderPanel({
+      review: review({
+        status: "applied",
+        appliedText: "本埠新聞，已於昨日到達。",
+      }),
+    });
+    fireEvent.keyDown(window, { key: "r" });
+    fireEvent.keyDown(window, { key: "e" });
+    expect(setSuggestionVerdict).not.toHaveBeenCalled();
+    expect(screen.queryByRole("textbox", { name: "编辑" })).toBeNull();
+    const rejectButtons = screen.getAllByRole("button", { name: "拒绝" });
+    expect((rejectButtons[0] as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("ignores panel shortcuts while an overlay modal dialog is open", () => {
+    const onClose = vi.fn();
+    renderPanel({ onClose });
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    document.body.appendChild(dialog);
+    try {
+      fireEvent.keyDown(window, { key: "r" });
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(setSuggestionVerdict).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      dialog.remove();
+    }
+  });
 });
 
 describe("ProofreadReviewPanel — apply / stale / undo", () => {
@@ -255,6 +289,18 @@ describe("ProofreadReviewPanel — edit cancel", () => {
     const input = screen.getByRole("textbox", { name: "编辑" });
     fireEvent.change(input, { target: { value: "己" } });
     fireEvent.keyDown(input, { key: "Escape" });
+    expect(setSuggestionVerdict).not.toHaveBeenCalled();
+  });
+
+  it("mousedown on row edit/reject buttons while editing prevents blur-commit", () => {
+    renderPanel({});
+    fireEvent.keyDown(window, { key: "e" });
+    const input = screen.getByRole("textbox", { name: "编辑" });
+    fireEvent.change(input, { target: { value: "误改" } });
+    const editButtons = screen.getAllByRole("button", { name: "编辑" });
+    const down = fireEvent.mouseDown(editButtons[0]!);
+    expect(down).toBe(false); // preventDefault called
+    fireEvent.click(editButtons[0]!);
     expect(setSuggestionVerdict).not.toHaveBeenCalled();
   });
 });

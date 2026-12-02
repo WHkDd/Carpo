@@ -130,4 +130,32 @@ describe("StatusBar rotation against the real store", () => {
     expect(useStore.getState().getPageState("a", 1).blocks).toHaveLength(1);
     expect(useStore.getState().jobStartClaim).toBeNull();
   });
+
+  it("cancels zoom editing on Escape without committing on blur", () => {
+    addImage("a");
+    const setPercent = vi.fn();
+    render(
+      <PageBitmapCacheProvider>
+        <StatusBar
+          canvasRef={{
+            current: {
+              zoomIn: vi.fn(),
+              zoomOut: vi.fn(),
+              fit: vi.fn(),
+              setPercent,
+              revealRect: vi.fn(),
+            },
+          }}
+        />
+      </PageBitmapCacheProvider>
+    );
+    const input = screen.getByRole("textbox", {
+      name: t("statusBar.zoomPercent"),
+    }) as HTMLInputElement;
+    input.focus();
+    fireEvent.change(input, { target: { value: "250" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.blur(input);
+    expect(setPercent).not.toHaveBeenCalled();
+  });
 });

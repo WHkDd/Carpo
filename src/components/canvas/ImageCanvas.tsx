@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   Stage,
   Layer,
@@ -27,6 +28,8 @@ import { useStore } from "@/store";
 import { useT } from "@/i18n";
 import type { Block } from "@/store/pageStateSlice";
 import { useElementSize } from "@/hooks/useElementSize";
+import { useDialogFocus } from "@/hooks/useDialogFocus";
+import { isImeCommit } from "@/lib/ime";
 import { cssHsl, subscribeArticleColorTokens } from "@/lib/article-color-token";
 import {
   layoutCanvasMapping,
@@ -256,6 +259,34 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
     const [deleteConfirm, setDeleteConfirm] = useState<{
       ids: string[];
     } | null>(null);
+    const deleteDialogRef = useRef<HTMLDivElement>(null);
+    useDialogFocus(deleteConfirm !== null, deleteDialogRef);
+
+    useEffect(() => {
+      if (!ctxMenu) return;
+      const onKey = (e: KeyboardEvent) => {
+        if (isImeCommit(e)) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setCtxMenu(null);
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    }, [ctxMenu]);
+
+    useEffect(() => {
+      if (!deleteConfirm) return;
+      const onKey = (e: KeyboardEvent) => {
+        if (isImeCommit(e)) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setDeleteConfirm(null);
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    }, [deleteConfirm]);
     const [colorVersion, setColorVersion] = useState(0);
     const [resizeTargetId, setResizeTargetId] = useState<string | null>(null);
     const [isPanning, setIsPanning] = useState(false);
@@ -457,7 +488,7 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
       const nodes = node ? [node] : [];
       transformer.nodes(nodes);
       transformer.getLayer()?.batchDraw();
-    }, [selectionOrder, manualDrawMode, editingBlockId, resizeTargetId]);
+    }, [selectionOrder, manualDrawMode, editingBlockId, resizeTargetId, stageMounted]);
 
     const handleBlockMouseDown = useCallback(
       (e: KonvaEventObject<MouseEvent>) => {
@@ -492,7 +523,7 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
         if (isMulti) {
           if (already) {
             s.removeFromSelection(fileId, page, blockId);
-            if (resizeTargetId === blockId) setResizeTargetId(null);
+            setResizeTargetId((cur) => (cur === blockId ? null : cur));
           } else {
             s.pushSelection(fileId, page, blockId);
             setResizeTargetId(blockId);
@@ -508,7 +539,7 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
         // the resize target so multi-selected blocks can still be adjusted
         // one by one instead of sharing a single group transformer.
       },
-      [resizeTargetId]
+      []
     );
 
     const handleBlockTransformEnd = useCallback((e: KonvaEventObject<Event>) => {
@@ -575,20 +606,22 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
         dragStartPos.current = {};
         return;
       }
+      const updates: Array<{ id: string; patch: { x: number; y: number } }> = [];
       order.forEach((id) => {
         const peer = blockRefs.current[id];
         if (!peer) return;
-        useStore.getState().updateBlock(ctx.fileId, ctx.page, id, {
-          x: peer.x(),
-          y: peer.y(),
-        });
+        updates.push({ id, patch: { x: peer.x(), y: peer.y() } });
       });
+      if (updates.length > 0) {
+        useStore.getState().updateBlocks(ctx.fileId, ctx.page, updates);
+      }
       dragStartPos.current = {};
     }, []);
 
     const { drawState, handlers: drawHandlers } = useDrawBlock({
       stageRef,
       manualDrawMode,
+      resetKey: `${file?.id ?? ""}:${currentPage}`,
       onBlockCreated: ({ x, y, w, h }) => {
         if (!file) return;
         const page = file.currentPage ?? 1;
@@ -809,6 +842,7 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
                       x={block.x}
                       y={block.y}
                       order={order}
+                      scale={scale}
                       colorVersion={colorVersion}
                     />
                   );
@@ -828,6 +862,7 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
                       x={block.x}
                       y={block.y}
                       order={block.articleOrder}
+                      scale={scale}
                       colorVersion={colorVersion}
                     />
                   );
@@ -857,60 +892,60 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
           </div>
         )}
 
-        {deleteConfirm && (
-          <div
-            className="absolute inset-0 z-[60] grid place-items-center bg-black/10"
-            role="presentation"
-            onMouseDown={() => setDeleteConfirm(null)}
-          >
+        {deleteConfirm &&
+          createPortal(
             <div
-              role="alertdialog"
-              aria-modal="true"
-              aria-labelledby="delete-blocks-title"
-              aria-describedby="delete-blocks-desc"
-              className="w-[320px] rounded-md border bg-popover p-4 shadow-xl"
-              onMouseDown={(e) => e.stopPropagation()}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") setDeleteConfirm(null);
-              }}
+              className="app-chrome fixed inset-0 z-[60] grid place-items-center bg-black/35 dark:bg-black/55"
+              role="presentation"
+              onMouseDown={() => setDeleteConfirm(null)}
             >
               <div
-                id="delete-blocks-title"
-                className="text-sm font-semibold text-foreground"
+                ref={deleteDialogRef}
+                role="alertdialog"
+                aria-modal="true"
+                aria-labelledby="delete-blocks-title"
+                aria-describedby="delete-blocks-desc"
+                className="w-[320px] rounded-md border border-border bg-popover p-4 shadow-xl"
+                onMouseDown={(e) => e.stopPropagation()}
               >
-                {t("canvas.deleteConfirmTitle")}
-              </div>
-              <div
-                id="delete-blocks-desc"
-                className="mt-2 text-sm text-foreground-muted"
-              >
-                {t("canvas.deleteConfirmBody", {
-                  count: deleteConfirm.ids.length,
-                })}
-              </div>
-              <div className="mt-4 flex justify-end gap-2">
-                <button
-                  type="button"
-                  className="rounded-md border px-3 py-1.5 text-sm text-foreground hover:bg-surface-2"
-                  onClick={() => setDeleteConfirm(null)}
+                <div
+                  id="delete-blocks-title"
+                  className="text-sm font-semibold text-foreground"
                 >
-                  {t("common.cancel")}
-                </button>
-                <button
-                  type="button"
-                  className="rounded-md bg-destructive px-3 py-1.5 text-sm text-destructive-foreground hover:opacity-90"
-                  autoFocus
-                  onClick={() => {
-                    performDelete(deleteConfirm.ids);
-                    setDeleteConfirm(null);
-                  }}
+                  {t("canvas.deleteConfirmTitle")}
+                </div>
+                <div
+                  id="delete-blocks-desc"
+                  className="mt-2 text-sm text-foreground-muted"
                 >
-                  {t("common.delete")}
-                </button>
+                  {t("canvas.deleteConfirmBody", {
+                    count: deleteConfirm.ids.length,
+                  })}
+                </div>
+                <div className="mt-4 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    className="rounded-md border px-3 py-1.5 text-sm text-foreground hover:bg-surface-2"
+                    onClick={() => setDeleteConfirm(null)}
+                  >
+                    {t("common.cancel")}
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded-md bg-destructive px-3 py-1.5 text-sm text-destructive-foreground hover:opacity-90"
+                    autoFocus
+                    onClick={() => {
+                      performDelete(deleteConfirm.ids);
+                      setDeleteConfirm(null);
+                    }}
+                  >
+                    {t("common.delete")}
+                  </button>
+                </div>
               </div>
-            </div>
-          </div>
-        )}
+            </div>,
+            document.body
+          )}
 
         {showLoadFailed && (
           <div

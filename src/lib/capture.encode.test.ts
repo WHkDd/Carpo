@@ -14,7 +14,11 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { encodeRegionAsJpegBase64 } from "./capture";
+import {
+  encodeBitmapRegionAsJpegBase64,
+  encodeRegionAsJpegBase64,
+  scaleCropToBitmap,
+} from "./capture";
 
 interface DrawCall {
   sx: number;
@@ -119,5 +123,39 @@ describe("encodeRegionAsJpegBase64", () => {
     toDataUrl.mockReturnValueOnce("data:image/png;base64,WRONG");
     await expect(encodeRegionAsJpegBase64(blob(), null)).rejects.toThrow();
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("scales native source coordinates down to a clamped bitmap via sourceSize", async () => {
+    // Simulates a >6000px scan (8000x10000 native) decoded into a clamped
+    // 4000x5000 preview bitmap. A crop at native x=4000..6000 must land on
+    // bitmap x=2000..3000 instead of throwing "outside the bitmap".
+    bitmapSize = { width: 4000, height: 5000 };
+    const crop = { x: 4000, y: 5000, width: 2000, height: 2500 };
+    expect(
+      scaleCropToBitmap(crop, { width: 8000, height: 10000 }, bitmapSize)
+    ).toEqual({ x: 2000, y: 2500, width: 1000, height: 1250 });
+
+    await encodeRegionAsJpegBase64(blob(), crop, {
+      sourceSize: { width: 8000, height: 10000 },
+    });
+    expect(drawCalls[0]).toMatchObject({
+      sx: 2000,
+      sy: 2500,
+      sw: 1000,
+      sh: 1250,
+    });
+  });
+
+  it("reuses a caller-owned ImageBitmap without closing it", () => {
+    const bitmap = { width: 3000, height: 4000, close } as unknown as ImageBitmap;
+    const out = encodeBitmapRegionAsJpegBase64(
+      bitmap,
+      { x: 300, y: 400, width: 600, height: 800 },
+      { maxEdge: 400 }
+    );
+    expect(out.base64).toMatch(/^ENCODED/);
+    expect(out.width).toBe(300);
+    expect(out.height).toBe(400);
+    expect(close).not.toHaveBeenCalled();
   });
 });

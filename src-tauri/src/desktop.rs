@@ -90,6 +90,15 @@ pub(crate) fn queue_open_paths<R: Runtime>(app: &AppHandle<R>, paths: Vec<String
     }
 }
 
+pub(crate) fn unqueue_open_paths<R: Runtime>(app: &AppHandle<R>, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let state = app.state::<DesktopState>();
+    let mut pending = state.pending_open_paths.lock().unwrap();
+    pending.retain(|p| !paths.contains(p));
+}
+
 pub fn queue_cli_open_paths<R: Runtime>(app: &AppHandle<R>, args: Vec<String>, cwd: &str) {
     let paths = collect_open_paths(args, Path::new(cwd));
     queue_open_paths(app, paths, true);
@@ -126,38 +135,56 @@ pub async fn notify_ocr_result(
         }
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        let identifier = if tauri::is_dev() {
-            "com.apple.Terminal"
-        } else {
-            app.config().identifier.as_str()
-        };
-        let _ = notify_rust::set_application(identifier);
-    }
-
     // The Tauri notification plugin owns permission handling, but its desktop
-    // send command drops the native response handle. Keep that handle here so
-    // Clicking the banner can focus Carpo and route back to the job's file.
-    let mut notification = notify_rust::Notification::new();
-    notification
-        .appname("Carpo")
-        .summary(&title)
-        .body(&body)
-        .auto_icon();
-    let handle = notification.show().map_err(|error| error.to_string())?;
-
+    // send command drops the native response handle. Run `show()` and
+    // `wait_for_response()` on the blocking pool so desktop notification IPC
+    // never blocks a Tokio worker thread, while still surfacing `show()`
+    // failures back to the caller.
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     tauri::async_runtime::spawn_blocking(move || {
-        let app_for_click = app.clone();
-        let _ = handle.wait_for_response(move |response: &notify_rust::NotificationResponse| {
-            if !response.is_default_action() {
+        #[cfg(target_os = "macos")]
+        {
+            let identifier = if tauri::is_dev() {
+                "com.apple.Terminal"
+            } else {
+                app.config().identifier.as_str()
+            };
+            let _ = notify_rust::set_application(identifier);
+        }
+
+        let mut notification = notify_rust::Notification::new();
+        notification
+            .appname("Carpo")
+            .summary(&title)
+            .body(&body)
+            .auto_icon();
+        let handle = match notification.show() {
+            Ok(handle) => {
+                let _ = tx.send(Ok(()));
+                handle
+            }
+            Err(error) => {
+                let _ = tx.send(Err(error.to_string()));
                 return;
             }
-            focus_main_window(&app_for_click);
-            let _ = app_for_click.emit(NOTIFICATION_OPEN_FILE, NotificationOpenPayload { file_id });
-        });
+        };
+
+        let app_for_click = app.clone();
+        if let Err(error) =
+            handle.wait_for_response(move |response: &notify_rust::NotificationResponse| {
+                if !response.is_default_action() {
+                    return;
+                }
+                focus_main_window(&app_for_click);
+                let _ =
+                    app_for_click.emit(NOTIFICATION_OPEN_FILE, NotificationOpenPayload { file_id });
+            })
+        {
+            log::warn!("notification wait_for_response failed: {error}");
+        }
     });
-    Ok(())
+    rx.await
+        .unwrap_or_else(|e| Err(format!("notification task failed: {e}")))
 }
 
 fn cancel_active_jobs<R: Runtime>(app: &AppHandle<R>) {

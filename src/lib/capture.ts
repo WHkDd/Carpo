@@ -84,6 +84,108 @@ export function fitWithinLongEdge(
 export interface EncodeOptions {
   maxEdge?: number;
   quality?: number;
+  /**
+   * Logical pixel dimensions the `crop` rectangle lives in, when the encoded
+   * bitmap was downscaled on load (e.g. >6000 px raster previews clamped by
+   * `PREVIEW_MAX_LONG_EDGE_PX`). When omitted or equal to `bitmap`, no scaling
+   * is applied.
+   */
+  sourceSize?: Size;
+}
+
+export interface EncodedJpegRegion {
+  base64: string;
+  width: number;
+  height: number;
+}
+
+/**
+ * Translates a crop from native/logical pixel coordinates into the decoded
+ * preview bitmap's pixel space when the preview was downscaled.
+ */
+export function scaleCropToBitmap(
+  crop: CaptureRect,
+  sourceSize: Size | undefined,
+  bitmap: Size
+): CaptureRect {
+  if (
+    !sourceSize ||
+    !(sourceSize.width > 0) ||
+    !(sourceSize.height > 0) ||
+    (sourceSize.width === bitmap.width && sourceSize.height === bitmap.height)
+  ) {
+    return crop;
+  }
+  const sx = bitmap.width / sourceSize.width;
+  const sy = bitmap.height / sourceSize.height;
+  return {
+    x: crop.x * sx,
+    y: crop.y * sy,
+    width: crop.width * sx,
+    height: crop.height * sy,
+  };
+}
+
+/**
+ * Encodes a region of an already-decoded `ImageBitmap` as bare base64 JPEG
+ * alongside the resulting pixel dimensions. Lets multi-crop callers reuse one
+ * page decode and avoid a second `createImageBitmap` solely to read dimensions.
+ */
+export function encodeBitmapRegionAsJpegBase64(
+  bitmap: ImageBitmap,
+  crop: CaptureRect | null,
+  options: EncodeOptions = {}
+): EncodedJpegRegion {
+  const full: CaptureRect = {
+    x: 0,
+    y: 0,
+    width: bitmap.width,
+    height: bitmap.height,
+  };
+  const scaledCrop = crop
+    ? scaleCropToBitmap(crop, options.sourceSize, bitmap)
+    : null;
+  const region = scaledCrop ? clampCrop(scaledCrop, bitmap) : full;
+  if (!region) {
+    throw new Error("crop does not overlap the page bitmap");
+  }
+  const target = fitWithinLongEdge(region, options.maxEdge);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = target.width;
+  canvas.height = target.height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("2d canvas context unavailable");
+  ctx.drawImage(
+    bitmap,
+    region.x,
+    region.y,
+    region.width,
+    region.height,
+    0,
+    0,
+    target.width,
+    target.height
+  );
+
+  const dataUrl = canvas.toDataURL(
+    "image/jpeg",
+    options.quality ?? PROOFREAD_IMAGE_JPEG_QUALITY
+  );
+  // `toDataURL` falls back to PNG when the requested type is unsupported,
+  // and does so silently. The backend labels whatever it receives as JPEG,
+  // so shipping PNG bytes under that label would hand the model a broken
+  // attachment — refuse instead.
+  if (!dataUrl.startsWith("data:image/jpeg")) {
+    throw new Error("canvas cannot encode JPEG");
+  }
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) throw new Error("malformed data URL from canvas");
+  return {
+    base64: dataUrl.slice(comma + 1),
+    width: target.width,
+    height: target.height,
+  };
 }
 
 /**
@@ -103,49 +205,7 @@ export async function encodeRegionAsJpegBase64(
 ): Promise<string> {
   const bitmap = await createImageBitmap(source);
   try {
-    const full: CaptureRect = {
-      x: 0,
-      y: 0,
-      width: bitmap.width,
-      height: bitmap.height,
-    };
-    const region = crop ? clampCrop(crop, bitmap) : full;
-    if (!region) {
-      throw new Error("crop does not overlap the page bitmap");
-    }
-    const target = fitWithinLongEdge(region, options.maxEdge);
-
-    const canvas = document.createElement("canvas");
-    canvas.width = target.width;
-    canvas.height = target.height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("2d canvas context unavailable");
-    ctx.drawImage(
-      bitmap,
-      region.x,
-      region.y,
-      region.width,
-      region.height,
-      0,
-      0,
-      target.width,
-      target.height
-    );
-
-    const dataUrl = canvas.toDataURL(
-      "image/jpeg",
-      options.quality ?? PROOFREAD_IMAGE_JPEG_QUALITY
-    );
-    // `toDataURL` falls back to PNG when the requested type is unsupported,
-    // and does so silently. The backend labels whatever it receives as JPEG,
-    // so shipping PNG bytes under that label would hand the model a broken
-    // attachment — refuse instead.
-    if (!dataUrl.startsWith("data:image/jpeg")) {
-      throw new Error("canvas cannot encode JPEG");
-    }
-    const comma = dataUrl.indexOf(",");
-    if (comma < 0) throw new Error("malformed data URL from canvas");
-    return dataUrl.slice(comma + 1);
+    return encodeBitmapRegionAsJpegBase64(bitmap, crop, options).base64;
   } finally {
     bitmap.close?.();
   }

@@ -27,6 +27,7 @@ import type {
   BatchExportLayout,
 } from "@/store/jobSlice";
 import { useT } from "@/i18n";
+import { isImeCommit } from "@/lib/ime";
 
 interface BatchExportDialogProps {
   open: boolean;
@@ -128,24 +129,33 @@ export function BatchExportDialog({
   );
 
   const dialogRef = useRef<HTMLDivElement>(null);
+  const openGenRef = useRef(0);
   useDialogFocus(open, dialogRef);
 
+  const safeClose = () => {
+    if (!starting) onClose();
+  };
+
   useEffect(() => {
+    openGenRef.current += 1;
     if (!open) return;
     setError(null);
     const onKey = (e: KeyboardEvent) => {
+      if (isImeCommit(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        if (!starting) onClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, starting, onClose]);
 
   if (!open) return null;
 
   const start = async () => {
+    if (starting) return;
+    const gen = openGenRef.current;
     setStarting(true);
     setError(null);
     try {
@@ -159,10 +169,11 @@ export function BatchExportDialog({
         recognizeOnly,
         userInitiated: true,
       });
+      if (openGenRef.current !== gen) return;
       if (result.status === "started") onStarted();
       else if (result.status === "error") setError(result.error);
     } finally {
-      setStarting(false);
+      if (openGenRef.current === gen) setStarting(false);
     }
   };
 
@@ -187,7 +198,7 @@ export function BatchExportDialog({
       <div
         role="presentation"
         className="absolute inset-0 bg-black/35 dark:bg-black/55"
-        onClick={onClose}
+        onClick={safeClose}
       />
       <div
         ref={dialogRef}
@@ -224,9 +235,10 @@ export function BatchExportDialog({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={safeClose}
+            disabled={starting}
             aria-label={t("common.close")}
-            className="grid h-7 w-7 place-items-center rounded-md text-foreground-muted transition-colors hover:bg-surface-2 hover:text-foreground"
+            className="grid h-7 w-7 place-items-center rounded-md text-foreground-muted transition-colors hover:bg-surface-2 hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -374,8 +386,9 @@ export function BatchExportDialog({
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
-              className="h-7 rounded px-3 text-[12px] text-foreground-muted hover:bg-surface hover:text-foreground"
+              onClick={safeClose}
+              disabled={starting}
+              className="h-7 rounded px-3 text-[12px] text-foreground-muted hover:bg-surface hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
             >
               {t("common.cancel")}
             </button>
@@ -531,7 +544,7 @@ function Segmented<K extends string>({
             aria-pressed={active}
             disabled={disabled}
             onClick={() => onChange(key)}
-            className={`h-5 rounded px-2 text-[11px] transition-colors ${
+            className={`h-5 rounded px-2 text-[11px] transition-colors disabled:pointer-events-none disabled:opacity-40 ${
               active
                 ? "bg-primary font-medium text-primary-foreground active:bg-primary/80"
                 : "text-foreground-muted hover:text-foreground active:bg-surface-overlay"

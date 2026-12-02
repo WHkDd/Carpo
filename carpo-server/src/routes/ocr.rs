@@ -7,23 +7,18 @@ use carpo_core::{
     config::{self, NonSecretSettings, Provider},
     error::AppError,
     jobs::{
-        grouped::{ArticleOcrPlan, FileKind, GroupedOcrRequest},
+        grouped::{ArticleOcrPlan, GroupedOcrRequest},
         proofread::{ProofreadRequest, ProofreadUnit},
         whole_file::WholeFileOcrRequest,
-        JobEvent, JobKind, JobListEntry,
+        JobEvent, JobKind, JobListEntry, JobStarted,
     },
     ocr,
     secrets::SecretProvider,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{app_state::ServerState, error::ServerResult};
-
-#[derive(Debug, Serialize)]
-pub struct JobStarted {
-    pub job_id: String,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct WebGroupedOcrRequest {
@@ -175,7 +170,14 @@ pub async fn list_provider_models(
             Some(value),
         ),
         _ => {
-            let settings = config::load(&state.data_dir)?;
+            let mut settings = config::load(&state.data_dir)?;
+            // Honor which provider tab the Settings UI asked to refresh while
+            // strictly keeping all user-configurable URLs (`openai_compatible_base_url`,
+            // `paddle_url`) from on-disk settings so a stored secret can never
+            // be sent to a request-supplied host.
+            if let Some(requested) = req.settings {
+                settings.provider = requested.provider;
+            }
             let secret = state
                 .secrets
                 .get(carpo_core::jobs::grouped::secret_key_for_provider(
@@ -216,11 +218,7 @@ pub async fn job_result(
 }
 
 fn file_record(state: &ServerState, file_id: Uuid) -> ServerResult<crate::app_state::FileRecord> {
-    let record = state
+    state
         .file(file_id)
-        .ok_or_else(|| AppError::FileNotFound(file_id.to_string()))?;
-    if !matches!(record.kind, FileKind::Image | FileKind::Pdf) {
-        return Err(AppError::Config("unsupported file kind".into()).into());
-    }
-    Ok(record)
+        .ok_or_else(|| AppError::FileNotFound(file_id.to_string()).into())
 }

@@ -177,11 +177,39 @@ impl Drop for PendingReply {
         self.pending.lock().unwrap().remove(&self.id);
     }
 }
-async fn wait_reply(rx: oneshot::Receiver<Reply>, duration: Duration) -> Reply {
-    tokio::time::timeout(duration, rx)
+enum WaitReplyError {
+    Timeout,
+    Stopped,
+    Frontend(String),
+}
+
+impl WaitReplyError {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::Stopped => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Frontend(_) => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Timeout => "frontend reply timed out",
+            Self::Stopped => "bridge stopped",
+            Self::Frontend(msg) => msg.as_str(),
+        }
+    }
+}
+
+async fn wait_reply(
+    rx: oneshot::Receiver<Reply>,
+    duration: Duration,
+) -> Result<Value, WaitReplyError> {
+    let reply = tokio::time::timeout(duration, rx)
         .await
-        .map_err(|_| "frontend reply timed out".to_string())?
-        .map_err(|_| "bridge stopped".to_string())?
+        .map_err(|_| WaitReplyError::Timeout)?
+        .map_err(|_| WaitReplyError::Stopped)?;
+    reply.map_err(WaitReplyError::Frontend)
 }
 async fn handle(State(state): State<HttpState>, request: Request<Body>) -> Response {
     if !state.active.load(Ordering::SeqCst) {
@@ -210,12 +238,19 @@ async fn handle(State(state): State<HttpState>, request: Request<Body>) -> Respo
         },
         Err(e) => return error(StatusCode::PAYLOAD_TOO_LARGE, e),
     };
+    let mut queued_import_paths: Option<Vec<String>> = None;
     if method == "POST" && path == "/v1/files/import" {
-        let paths = match import_paths(&body) {
+        let body_for_scan = body.clone();
+        let paths = match tokio::task::spawn_blocking(move || import_paths(&body_for_scan))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|inner| inner)
+        {
             Ok(p) => p,
             Err(e) => return error(StatusCode::BAD_REQUEST, e),
         };
         crate::desktop::queue_open_paths(&state.app, paths.clone(), false);
+        queued_import_paths = Some(paths.clone());
         body = json!({"paths":paths});
     }
     let id = uuid::Uuid::new_v4().to_string();
@@ -235,6 +270,9 @@ async fn handle(State(state): State<HttpState>, request: Request<Body>) -> Respo
             body,
         },
     ) {
+        if let Some(paths) = queued_import_paths.as_deref() {
+            crate::desktop::unqueue_open_paths(&state.app, paths);
+        }
         return error(StatusCode::SERVICE_UNAVAILABLE, e);
     }
     match wait_reply(rx, REPLY_TIMEOUT).await {
@@ -244,14 +282,12 @@ async fn handle(State(state): State<HttpState>, request: Request<Body>) -> Respo
             }
             Json(data).into_response()
         }
-        Err(e) => error(
-            if e.contains("timed out") {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::BAD_REQUEST
-            },
-            e,
-        ),
+        Err(e) => {
+            if let Some(paths) = queued_import_paths.as_deref() {
+                crate::desktop::unqueue_open_paths(&state.app, paths);
+            }
+            error(e.status(), e.message())
+        }
     }
 }
 
@@ -282,12 +318,26 @@ fn import_paths(body: &Value) -> Result<Vec<String>, String> {
     if paths.iter().any(|p| !Path::new(p).is_absolute()) {
         return Err("paths must be absolute".into());
     }
-    let valid = crate::desktop::collect_open_paths(paths.clone(), Path::new("/"));
-    if body.get("paths").is_some()
-        && valid.len() != paths.iter().collect::<std::collections::HashSet<_>>().len()
-    {
-        return Err("paths contain missing or unsupported files".into());
-    }
+    let valid = if body.get("paths").is_some() {
+        // Validate every explicitly listed path individually before deduping
+        // canonical paths so aliased paths to the same valid file (e.g.
+        // `/tmp/a.pdf` and `/private/tmp/a.pdf`) are accepted while any
+        // missing or unsupported path still fails loudly.
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw in paths {
+            let resolved = crate::desktop::collect_open_paths(vec![raw], Path::new("/"));
+            let Some(canonical) = resolved.into_iter().next() else {
+                return Err("paths contain missing or unsupported files".into());
+            };
+            if seen.insert(canonical.clone()) {
+                out.push(canonical);
+            }
+        }
+        out
+    } else {
+        crate::desktop::collect_open_paths(paths, Path::new("/"))
+    };
     if valid.is_empty() {
         return Err("no supported files found".into());
     }
@@ -367,25 +417,22 @@ pub async fn agent_bridge_unit_images(
     }
     let mut results = Vec::new();
     for (page, plans) in pages {
-        let (bitmap, width, height) = if kind == "pdf" {
-            let rendered = state
+        let bitmap = if kind == "pdf" {
+            // Render directly to a lossless `DynamicImage` instead of round-tripping
+            // through `render_png` (which encodes preview JPEG) + blocking decode.
+            state
                 .pdf
-                .render_png(PathBuf::from(&path), page, 150)
+                .render_image_cancellable(PathBuf::from(&path), page, 150, None, None)
                 .await
-                .map_err(|e| e.to_string())?;
-            let bitmap = image::load_from_memory(&rendered.bytes).map_err(|e| e.to_string())?;
-            (bitmap, rendered.width, rendered.height)
+                .map_err(|e| e.to_string())?
         } else {
             let source_path = path.clone();
-            let bitmap = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 carpo_core::image::load_from_disk(Path::new(&source_path))
             })
             .await
             .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-            let width = bitmap.width();
-            let height = bitmap.height();
-            (bitmap, width, height)
+            .map_err(|e| e.to_string())?
         };
         for (index, plan) in plans {
             let cropped = if let Some(crop) = plan.crop {
@@ -397,12 +444,10 @@ pub async fn agent_bridge_unit_images(
                 {
                     return Err("invalid image crop".into());
                 }
-                let sx = bitmap.width() as f64 / width as f64;
-                let sy = bitmap.height() as f64 / height as f64;
-                let x = (crop.x * sx).max(0.0).floor() as u32;
-                let y = (crop.y * sy).max(0.0).floor() as u32;
-                let right = ((crop.x + crop.width) * sx).ceil().max(0.0) as u32;
-                let bottom = ((crop.y + crop.height) * sy).ceil().max(0.0) as u32;
+                let x = crop.x.max(0.0).floor() as u32;
+                let y = crop.y.max(0.0).floor() as u32;
+                let right = (crop.x + crop.width).ceil().max(0.0) as u32;
+                let bottom = (crop.y + crop.height).ceil().max(0.0) as u32;
                 let w = right.min(bitmap.width()).saturating_sub(x);
                 let h = bottom.min(bitmap.height()).saturating_sub(y);
                 if w == 0 || h == 0 {
@@ -459,12 +504,15 @@ pub struct ExportOutput {
     format: String,
     data: Option<Vec<u8>>,
     document: Option<carpo_core::ocr::paddle_json::LayoutDocument>,
+    #[serde(default)]
+    options: Option<crate::layout_pdf::LayoutPdfExportOptions>,
 }
-fn output_file(
+fn write_export_bytes(
     target: &Path,
     stem: Option<&str>,
     extension: &str,
-) -> Result<(PathBuf, std::fs::File), String> {
+    data: &[u8],
+) -> Result<PathBuf, String> {
     if !target.is_absolute() {
         return Err("target must be absolute".into());
     }
@@ -483,29 +531,50 @@ fn output_file(
             };
             let path = target.join(name);
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((path, file)),
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(data) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(e.to_string());
+                    }
+                    return Ok(path);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.to_string()),
             }
         }
         Err("too many output filename collisions".into())
     } else {
-        if !target.parent().is_some_and(Path::is_dir) || target.is_dir() {
+        let Some(parent) = target.parent().filter(|p| p.is_dir()) else {
+            return Err(
+                "target must be a file with an existing parent directory for merged".into(),
+            );
+        };
+        if target.is_dir() {
             return Err(
                 "target must be a file with an existing parent directory for merged".into(),
             );
         }
-        // Merged exports intentionally replace the explicitly requested file.
-        let file = OpenOptions::new()
+        // Write to a sibling temp file then rename atomically so an I/O error
+        // mid-write never truncates or corrupts an existing merged target.
+        let tmp = parent.join(format!(".carpo-export-{}.tmp", uuid::Uuid::new_v4()));
+        let write_result = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
-            .open(target)
-            .map_err(|e| e.to_string())?;
-        Ok((target.to_path_buf(), file))
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(data));
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        if let Err(e) = std::fs::rename(&tmp, target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(target.to_path_buf())
     }
 }
-fn export_output(output: ExportOutput, cache: &Path) -> Result<Value, String> {
+fn export_output(output: ExportOutput) -> Result<Value, String> {
     if !["md", "docx", "layout-pdf"].contains(&output.format.as_str()) {
         return Err("unsupported export format".into());
     }
@@ -514,48 +583,58 @@ fn export_output(output: ExportOutput, cache: &Path) -> Result<Value, String> {
     } else {
         &output.format
     };
-    // Validate/render before opening the requested destination. A missing font
-    // must never truncate an existing merged document.
+    // Validate/render before touching the destination. A missing font must
+    // never truncate an existing merged document.
     let (data, mut result) = if output.format == "layout-pdf" {
-        let document = output
-            .document
-            .ok_or("layout-pdf requires recognized layout pages")?;
-        std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
-        let scratch = cache.join(format!("{}.pdf", uuid::Uuid::new_v4()));
-        let rendered = crate::layout_pdf::export_layout_pdf_to_path(
-            crate::layout_pdf::LayoutPdfExportRequest {
+        let options = output
+            .options
+            .unwrap_or_else(|| crate::layout_pdf::LayoutPdfExportOptions {
+                include_header: true,
+                include_footer: true,
+                include_aside_text: true,
+                include_images: true,
+                ..Default::default()
+            });
+        let document = match output.document {
+            Some(doc) => doc,
+            None if !options.parts.is_empty() => carpo_core::ocr::paddle_json::LayoutDocument {
+                source: "paddle".into(),
+                pages: Vec::new(),
+            },
+            None => return Err("layout-pdf requires recognized layout pages".into()),
+        };
+        let (bytes, page_count, warnings) = crate::layout_pdf::render_layout_pdf_bytes(
+            &crate::layout_pdf::LayoutPdfExportRequest {
                 document,
-                target_path: scratch.to_string_lossy().into_owned(),
-                options: Default::default(),
+                target_path: String::new(),
+                options,
             },
         )
-        .map_err(|e| e.to_string());
-        let bytes = rendered
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|_| std::fs::read(&scratch).map_err(|e| e.to_string()));
-        let _ = std::fs::remove_file(scratch);
-        (bytes?, json!(rendered?))
+        .map_err(|e| e.to_string())?;
+        let warning_count = warnings.len() as u32;
+        (
+            bytes,
+            json!({
+                "pageCount": page_count,
+                "warningCount": warning_count,
+                "warnings": warnings,
+            }),
+        )
     } else {
         (output.data.ok_or("missing export data")?, json!({}))
     };
-    let (path, mut file) =
-        output_file(Path::new(&output.target), output.stem.as_deref(), extension)?;
-    file.write_all(&data).map_err(|e| e.to_string())?;
+    let path = write_export_bytes(
+        Path::new(&output.target),
+        output.stem.as_deref(),
+        extension,
+        &data,
+    )?;
     result["targetPath"] = json!(path);
     Ok(result)
 }
 #[tauri::command]
-pub async fn agent_bridge_write_export(
-    app: AppHandle,
-    output: ExportOutput,
-) -> Result<Value, String> {
-    let cache = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("agent-bridge-exports");
-    tokio::task::spawn_blocking(move || export_output(output, &cache))
+pub async fn agent_bridge_write_export(output: ExportOutput) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || export_output(output))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -646,20 +725,21 @@ mod tests {
             format: "md".into(),
             data: Some("校对文本".as_bytes().to_vec()),
             document: None,
+            options: None,
         };
-        let a = export_output(make(Some("scan"), dir.path()), dir.path()).unwrap();
-        let b = export_output(make(Some("scan"), dir.path()), dir.path()).unwrap();
+        let a = export_output(make(Some("scan"), dir.path())).unwrap();
+        let b = export_output(make(Some("scan"), dir.path())).unwrap();
         assert!(a["targetPath"].as_str().unwrap().ends_with("scan.md"));
         assert!(b["targetPath"].as_str().unwrap().ends_with("scan (2).md"));
         assert_eq!(
             std::fs::read_to_string(dir.path().join("scan.md")).unwrap(),
             "校对文本"
         );
-        assert!(export_output(make(Some("../escape"), dir.path()), dir.path()).is_err());
-        assert!(export_output(make(None, Path::new("relative.md")), dir.path()).is_err());
+        assert!(export_output(make(Some("../escape"), dir.path())).is_err());
+        assert!(export_output(make(None, Path::new("relative.md"))).is_err());
         let target = dir.path().join("merged.md");
         std::fs::write(&target, "old").unwrap();
-        export_output(make(None, &target), dir.path()).unwrap();
+        export_output(make(None, &target)).unwrap();
         assert_eq!(std::fs::read_to_string(target).unwrap(), "校对文本");
     }
     #[tokio::test]
@@ -671,11 +751,36 @@ mod tests {
             id: "x".into(),
             pending: pending.clone(),
         };
-        assert!(wait_reply(rx, Duration::from_millis(1))
-            .await
-            .unwrap_err()
-            .contains("timed out"));
+        let err = wait_reply(rx, Duration::from_millis(1)).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(err.message().contains("timed out"));
         drop(guard);
         assert!(pending.lock().unwrap().is_empty());
+
+        let (tx2, rx2) = oneshot::channel();
+        drop(tx2);
+        let stopped = wait_reply(rx2, Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(stopped.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn import_paths_dedupes_valid_duplicates_and_rejects_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("page.png");
+        std::fs::write(&file, b"fake").unwrap();
+        let abs = file.to_string_lossy().into_owned();
+
+        // Duplicate entries resolving to the same valid file should succeed and dedupe.
+        let valid = import_paths(&json!({ "paths": [abs.clone(), abs.clone()] })).unwrap();
+        assert_eq!(valid.len(), 1);
+
+        // Mixing a valid file with a missing path must fail loudly.
+        let missing = dir
+            .path()
+            .join("missing.png")
+            .to_string_lossy()
+            .into_owned();
+        let err = import_paths(&json!({ "paths": [abs, missing] })).unwrap_err();
+        assert!(err.contains("missing or unsupported"), "{err}");
     }
 }

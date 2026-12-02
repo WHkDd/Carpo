@@ -2,7 +2,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getLanguage, setLanguage } from "@/i18n";
+import { getLanguage, setLanguage, t } from "@/i18n";
 import { getThemePreference, setThemePreference } from "@/lib/theme";
 import { getSecret, setSettings as ipcSetSettings } from "@/lib/tauri";
 import { DEFAULT_SETTINGS } from "@/store/settingsSlice";
@@ -38,6 +38,8 @@ describe("SettingsDialog language selection", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    committed.provider = "openai";
+    committed.proofread_provider = null;
     vi.mocked(getSecret).mockResolvedValue(false);
     vi.mocked(ipcSetSettings).mockResolvedValue(undefined);
     setLanguage("zh");
@@ -92,5 +94,14 @@ describe("SettingsDialog language selection", () => {
     expect(getThemePreference()).toBe("system");
     expect(document.documentElement.classList.contains("dark")).toBe(false);
     expect(ipcSetSettings).not.toHaveBeenCalled();
+  });
+
+  it("shows proofread incompatibility warning when OCR provider is PaddleOCR and proofread follows OCR", () => {
+    committed.provider = "paddleocr";
+    committed.proofread_provider = null;
+    render(<SettingsDialog open onClose={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("tab", { name: t("settings.proofreadTab") }));
+    expect(screen.getByText(t("settings.proofreadProviderNote"))).toBeTruthy();
   });
 });

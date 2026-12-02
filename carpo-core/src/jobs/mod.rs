@@ -122,6 +122,10 @@ pub struct JobEvent {
 /// that were already subscribed, so a page refresh or a reconnect gap loses
 /// the event entirely unless something else remembers it.
 const RECENT_RETENTION: Duration = Duration::from_secs(15 * 60);
+/// Hard cap on retained terminal events so long-running server instances
+/// cannot accumulate unbounded multi-megabyte `DoneEvent` payloads within
+/// a 15-minute window.
+const MAX_RECENT_EVENTS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct EventBus {
@@ -146,6 +150,16 @@ impl EventBus {
                     if let Some(job_id) = event.payload.get("job_id").and_then(Value::as_str) {
                         let mut recent = self.recent.lock();
                         recent.retain(|_, (at, _)| at.elapsed() < RECENT_RETENTION);
+                        while recent.len() >= MAX_RECENT_EVENTS {
+                            let Some(oldest_key) = recent
+                                .iter()
+                                .min_by_key(|(_, (at, _))| *at)
+                                .map(|(k, _)| k.clone())
+                            else {
+                                break;
+                            };
+                            recent.remove(&oldest_key);
+                        }
                         recent.insert(job_id.to_string(), (Instant::now(), event.clone()));
                     }
                 }
@@ -166,11 +180,9 @@ impl EventBus {
     /// reconciliation: a lost SSE `done` event can be recovered by polling
     /// this instead of leaving the UI stuck on "识别中" forever.
     pub fn recent(&self, job_id: &str) -> Option<JobEvent> {
-        let recent = self.recent.lock();
-        recent
-            .get(job_id)
-            .filter(|(at, _)| at.elapsed() < RECENT_RETENTION)
-            .map(|(_, event)| event.clone())
+        let mut recent = self.recent.lock();
+        recent.retain(|_, (at, _)| at.elapsed() < RECENT_RETENTION);
+        recent.get(job_id).map(|(_, event)| event.clone())
     }
 }
 
@@ -195,6 +207,11 @@ pub struct JobRegistry {
 pub struct JobListEntry {
     pub job_id: String,
     pub kind: JobKind,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobStarted {
+    pub job_id: String,
 }
 
 /// How many jobs may be registered at once, process-wide.

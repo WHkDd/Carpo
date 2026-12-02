@@ -29,10 +29,10 @@ serde_json = "1"
 
 # Local process bridge
 axum = "0.7"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 # Async
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 
 # PDF export
 printpdf = { version = "0.9.1", default-features = false }
@@ -48,14 +48,13 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 log = "0.4"
 
 # Misc
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4"] }
 tauri-plugin-window-state = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 notify-rust = "4.18.0"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
 
 [features]

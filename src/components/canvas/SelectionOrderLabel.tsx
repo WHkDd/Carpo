@@ -6,14 +6,22 @@ export interface SelectionOrderLabelProps {
   x: number;
   y: number;
   order: number;
+  scale: number;
   colorVersion: number;
 }
 
-function SelectionOrderLabelImpl({ x, y, order, colorVersion }: SelectionOrderLabelProps) {
+function SelectionOrderLabelImpl({
+  x,
+  y,
+  order,
+  scale,
+  colorVersion,
+}: SelectionOrderLabelProps) {
   const PAD = 4;
   const FONT_SIZE = 11;
   const MIN_W = 18;
   const H = 18;
+  const invScale = scale > 0 ? 1 / scale : 1;
   const text = String(order);
   // Approximate width: each digit ~7px at 11px font + 8px padding
   const textW = Math.max(MIN_W, text.length * 7 + 8);
@@ -30,7 +38,13 @@ function SelectionOrderLabelImpl({ x, y, order, colorVersion }: SelectionOrderLa
   }, [colorVersion]);
 
   return (
-    <Group x={x + PAD} y={y + PAD} listening={false}>
+    <Group
+      x={x + PAD * invScale}
+      y={y + PAD * invScale}
+      scaleX={invScale}
+      scaleY={invScale}
+      listening={false}
+    >
       <Rect
         width={textW}
         height={H}

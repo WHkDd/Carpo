@@ -7,10 +7,14 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { encodeRegionAsJpegBase64 } from "@/lib/capture";
+import { encodeBitmapRegionAsJpegBase64 } from "@/lib/capture";
 import { OcrResultPreview } from "./OcrResultPreview";
 vi.mock("@/lib/capture", () => ({
-  encodeRegionAsJpegBase64: vi.fn(async () => "/9j/2Q=="),
+  encodeBitmapRegionAsJpegBase64: vi.fn(() => ({
+    base64: "/9j/2Q==",
+    width: 200,
+    height: 200,
+  })),
 }));
 
 afterEach(() => {
@@ -97,13 +101,18 @@ describe("Paddle result preview", () => {
     fireEvent.error(picture);
     expect(screen.getByText("原图")).not.toBeNull();
   });
-  it("uses the current page's measured crop for a relative Paddle image name", async () => {
+  it("uses one decoded page bitmap to crop relative Paddle image names", async () => {
     const blob = new Blob(["page"]);
+    const bitmap = { width: 500, height: 700, close: vi.fn() };
     const fetch = vi.fn(async () => ({ ok: true, blob: async () => blob }));
+    const createImageBitmapMock = vi.fn(async () => bitmap);
     vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("createImageBitmap", createImageBitmapMock);
     render(
       <OcrResultPreview
-        text={'<img src="imgs/figure.jpg" alt="原页图片">'}
+        text={
+          '<img src="imgs/figure.jpg" alt="原页图片">\n\n<img src="imgs/figure2.jpg" alt="原页图片二">'
+        }
         layout={{
           index: 1,
           width: 1000,
@@ -114,6 +123,12 @@ describe("Paddle result preview", () => {
               text: "",
               bbox: [100, 200, 500, 600],
               imageRef: "imgs/figure.jpg",
+            },
+            {
+              label: "image",
+              text: "",
+              bbox: [500, 600, 900, 1000],
+              imageRef: "imgs/figure2.jpg",
             },
           ],
         }}
@@ -126,11 +141,28 @@ describe("Paddle result preview", () => {
       ).toBe("data:image/jpeg;base64,/9j/2Q=="),
     );
     expect(fetch).toHaveBeenCalledWith("blob:original-page");
-    expect(encodeRegionAsJpegBase64).toHaveBeenCalledWith(blob, {
-      x: 50,
-      y: 100,
-      width: 200,
-      height: 200,
-    });
+    expect(createImageBitmapMock).toHaveBeenCalledTimes(1);
+    expect(createImageBitmapMock).toHaveBeenCalledWith(blob);
+    expect(encodeBitmapRegionAsJpegBase64).toHaveBeenCalledTimes(2);
+    expect(encodeBitmapRegionAsJpegBase64).toHaveBeenNthCalledWith(
+      1,
+      bitmap,
+      {
+        x: 50,
+        y: 100,
+        width: 200,
+        height: 200,
+      },
+      { sourceSize: { width: 500, height: 700 } },
+    );
+    expect(bitmap.close).toHaveBeenCalledTimes(1);
+  });
+  it("wraps orphan table row/cell fragments so HTML5 parsing keeps the cells", () => {
+    const { container } = render(
+      <OcrResultPreview text={"<tr><td>甲</td><td>乙</td></tr>"} />,
+    );
+    const cells = screen.getAllByRole("cell");
+    expect(cells.map((cell) => cell.textContent)).toEqual(["甲", "乙"]);
+    expect(container.querySelector("table")).not.toBeNull();
   });
 });

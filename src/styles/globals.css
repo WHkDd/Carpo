@@ -225,9 +225,10 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Konva stages contain absolutely-positioned canvases */
+  /* Konva stages contain absolutely-positioned canvases; keep transparent so
+   * the surrounding `bg-canvas` backing surface remains visible. */
   .konvajs-content {
-    background: hsl(var(--background));
+    background: transparent;
   }
 }
 

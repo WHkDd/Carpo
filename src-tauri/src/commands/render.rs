@@ -1,14 +1,8 @@
 use std::{path::PathBuf, sync::Arc};
 
-use carpo_core::{error::AppResult, state::AppState};
-use serde::{Deserialize, Serialize};
+use carpo_core::{error::AppResult, image::pack_binary_image, pdf::PdfInfoData, state::AppState};
+use serde::Deserialize;
 use tauri::{ipc::Response, State};
-
-#[derive(Debug, Serialize)]
-pub struct PdfInfo {
-    pub page_count: u32,
-    pub title: Option<String>,
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,12 +12,8 @@ pub enum RenderPurpose {
 }
 
 #[tauri::command]
-pub async fn get_pdf_info(path: String, state: State<'_, Arc<AppState>>) -> AppResult<PdfInfo> {
-    let info = state.pdf.info(PathBuf::from(path)).await?;
-    Ok(PdfInfo {
-        page_count: info.page_count,
-        title: info.title,
-    })
+pub async fn get_pdf_info(path: String, state: State<'_, Arc<AppState>>) -> AppResult<PdfInfoData> {
+    state.pdf.info(PathBuf::from(path)).await
 }
 
 /// Returns the preview-grade page bitmap as raw binary:
@@ -41,9 +31,9 @@ pub async fn render_page(
 ) -> AppResult<Response> {
     log::info!("rendering PDF page {page} at {dpi} dpi for {purpose:?}");
     let rendered = state.pdf.render_png(PathBuf::from(path), page, dpi).await?;
-    let mut out = Vec::with_capacity(8 + rendered.bytes.len());
-    out.extend_from_slice(&rendered.width.to_le_bytes());
-    out.extend_from_slice(&rendered.height.to_le_bytes());
-    out.extend_from_slice(&rendered.bytes);
-    Ok(Response::new(out))
+    Ok(Response::new(pack_binary_image(
+        rendered.width,
+        rendered.height,
+        &rendered.bytes,
+    )))
 }

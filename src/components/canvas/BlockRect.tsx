@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useCallback } from "react";
 import { Rect } from "react-konva";
 import type { KonvaEventObject } from "konva/lib/Node";
 import type { Rect as KRect } from "konva/lib/shapes/Rect";
@@ -71,10 +71,15 @@ function BlockRectImpl(props: BlockRectProps) {
         ? cssHsl("--canvas-accent-strong")
         : cssHsl("--canvas-accent");
 
+  const setNodeRef = useCallback(
+    (node: KRect | null) => registerRef(block.id, node),
+    [registerRef, block.id]
+  );
+
   return (
     <Rect
       id={block.id}
-      ref={(node) => registerRef(block.id, node)}
+      ref={setNodeRef}
       x={block.x}
       y={block.y}
       width={block.w}

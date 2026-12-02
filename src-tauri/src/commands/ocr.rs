@@ -6,19 +6,13 @@ use carpo_core::{
         grouped::{self, GroupedOcrRequest},
         proofread::{self, ProofreadRequest},
         whole_file::{self, WholeFileOcrRequest},
-        JobKind, JobListEntry,
+        JobKind, JobListEntry, JobStarted,
     },
     ocr,
     state::AppState,
 };
-use serde::Serialize;
 use tauri::{AppHandle, State};
 use uuid::Uuid;
-
-#[derive(Debug, Serialize)]
-pub struct JobStarted {
-    pub job_id: String,
-}
 
 #[tauri::command]
 pub async fn start_grouped_ocr(
@@ -88,11 +82,12 @@ pub async fn list_provider_models(
         Some(s) => s,
         None => crate::config::load(&app)?,
     };
-    let secret = if let Some(s) = secret {
-        Some(s)
-    } else {
-        let secret_key = grouped::secret_key_for_provider(settings.provider);
-        state.secrets.get(secret_key).await?
+    let secret = match secret {
+        Some(s) if !s.is_empty() => Some(s),
+        _ => {
+            let secret_key = grouped::secret_key_for_provider(settings.provider);
+            state.secrets.get(secret_key).await?
+        }
     };
     ocr::list_models(&state.http, &settings, secret.as_deref()).await
 }

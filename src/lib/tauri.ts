@@ -18,7 +18,6 @@ import type {
   LayoutPdfExportRequest,
   LayoutPdfExportResult,
   PaddleJsonImport,
-  PaddleJsonPreflightReport,
   ReadingMarkdownExportResult,
 } from "./layout-document";
 
@@ -27,11 +26,6 @@ import type {
  * tauri::command surface explicit — when a backend signature changes, TypeScript
  * compilation breaks loudly here rather than at every call site.
  */
-
-export async function ping(): Promise<string> {
-  if (!isTauriRuntime()) return httpText("/healthz");
-  return invoke<string>("ping");
-}
 
 export interface FetchedBitmap {
   width: number;
@@ -85,7 +79,7 @@ export async function rotateImage(path: string, clockwise: boolean): Promise<str
 
 export async function listSupportedExtensions(): Promise<string[]> {
   if (!isTauriRuntime()) {
-    return ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "pdf"];
+    return ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "dng", "pdf"];
   }
   return invoke<string[]>("list_supported_extensions");
 }
@@ -106,6 +100,7 @@ export async function importClipboardImage(): Promise<ClipboardImageImport | nul
 
 /** Desktop only: which of `paths` still exist as files, in order. */
 export async function pathsExist(paths: string[]): Promise<boolean[]> {
+  if (!isTauriRuntime()) return paths.map(() => false);
   return invoke<boolean[]>("paths_exist", { paths });
 }
 
@@ -286,22 +281,6 @@ export async function getJobResult(
   return (await res.json()) as JobEventEnvelope;
 }
 
-export async function openLogDir(): Promise<string> {
-  if (!isTauriRuntime()) {
-    throw new Error(t("runtime.logDirDesktopOnly"));
-  }
-  return invoke<string>("open_log_dir");
-}
-
-export async function analyzePaddleJson(
-  path: string
-): Promise<PaddleJsonPreflightReport> {
-  if (!isTauriRuntime()) {
-    throw new Error(t("runtime.paddleJsonDesktopOnly"));
-  }
-  return invoke<PaddleJsonPreflightReport>("analyze_paddle_json", { path });
-}
-
 export async function importPaddleJson(
   path: string
 ): Promise<PaddleJsonImport> {
@@ -349,6 +328,20 @@ export async function uploadFile(file: File): Promise<UploadedFile> {
   });
 }
 
+/** Browser/Docker only: reclaims the server-side upload copy when a file
+ *  leaves the queue. Best-effort — ignores 404 or transport errors so local
+ *  removal never stalls on a disconnected server. */
+export async function deleteUploadedFile(fileId: string): Promise<void> {
+  if (isTauriRuntime() || !fileId) return;
+  try {
+    await fetch(`/api/files/${encodeURIComponent(fileId)}`, {
+      method: "DELETE",
+    });
+  } catch {
+    // Best-effort server cleanup.
+  }
+}
+
 export type KeyStatus = Record<SecretKey, boolean>;
 
 export async function getKeyStatus(): Promise<KeyStatus> {
@@ -359,12 +352,6 @@ export async function getKeyStatus(): Promise<KeyStatus> {
     openai_compatible_key: boolean;
   }>("/api/settings/key-status");
   return raw;
-}
-
-async function httpText(path: string): Promise<string> {
-  const res = await fetch(path);
-  if (!res.ok) throw await httpError(res);
-  return res.text();
 }
 
 async function httpArrayBuffer(path: string): Promise<ArrayBuffer> {

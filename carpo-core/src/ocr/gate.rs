@@ -79,12 +79,13 @@ async fn acquire_from<'a>(
     cancel: &CancellationToken,
 ) -> AppResult<SemaphorePermit<'a>> {
     tokio::select! {
-        permit = gates.for_provider(provider).acquire() => {
-            permit.map_err(|_| AppError::Internal("provider gate closed".into()))
-        }
+        biased;
         _ = cancel.cancelled() => Err(AppError::Cancelled(
             crate::tr!("等待调用配额时取消", "cancelled while waiting for a provider slot").into(),
         )),
+        permit = gates.for_provider(provider).acquire() => {
+            permit.map_err(|_| AppError::Internal("provider gate closed".into()))
+        }
     }
 }
 

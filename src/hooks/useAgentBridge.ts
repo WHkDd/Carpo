@@ -1,7 +1,6 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { buildLayoutDocumentFromRecognizedPages } from "@/components/structure/OcrTextPanel";
 import { useStore } from "@/store";
 import { isTauriRuntime, logWarn } from "@/lib/runtime";
 import {
@@ -21,6 +20,10 @@ import {
   type ProofreadTarget,
 } from "@/lib/proofread";
 import { proofreadTargetText } from "@/store/jobSlice";
+import {
+  buildLayoutDocumentFromRecognizedPages,
+  DEFAULT_LAYOUT_PDF_EXPORT_OPTIONS,
+} from "@/lib/layout-document";
 import type { ProofreadSuggestion } from "@/lib/ipc-types";
 import { consumePendingOpenPaths } from "./useDesktopIntegration";
 
@@ -157,9 +160,13 @@ export async function dispatchAgentRequest(
       );
       const outputs = [];
       for (const doc of planOutputDocs(layout, entries)) {
-        const pages = doc.entries.flatMap(
-          (entry) => documents.get(entry.fileId)!.pages,
-        );
+        const parts = doc.entries.map((entry) => ({
+          name: entry.name,
+          document: documents.get(entry.fileId)!,
+          sourceImages: {},
+          articles: [],
+        }));
+        const pages = parts.flatMap((part) => part.document.pages);
         outputs.push(
           await invoke("agent_bridge_write_export", {
             output: {
@@ -167,6 +174,10 @@ export async function dispatchAgentRequest(
               stem: layout === "merged" ? undefined : safeFileStem(doc.stem),
               format: "layout-pdf",
               document: { source: "paddle", pages },
+              options: {
+                ...DEFAULT_LAYOUT_PDF_EXPORT_OPTIONS,
+                parts,
+              },
             },
           }),
         );

@@ -23,7 +23,7 @@ pub fn load_from_disk(path: &Path) -> AppResult<DynamicImage> {
         )));
     }
 
-    if !is_supported_extension(path) {
+    if !is_supported_extension(path) || has_extension(path, "pdf") {
         return Err(AppError::Image("unsupported format".to_string()));
     }
 
@@ -157,6 +157,16 @@ fn has_extension(path: &Path, want: &str) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case(want))
+}
+
+/// Packs a preview image into the wire format shared by Tauri IPC and
+/// `carpo-server`: `[width:u32 LE][height:u32 LE][encoded image bytes]`.
+pub fn pack_binary_image(width: u32, height: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + bytes.len());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(bytes);
+    out
 }
 
 #[cfg(test)]

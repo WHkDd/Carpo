@@ -46,7 +46,6 @@ use crate::state::AppState;
 // Per-provider in-flight OCR call ceiling lives in `ocr::concurrency_for`.
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
 pub struct WholeFileOcrRequest {
     pub file_id: String,
     pub path: String,
@@ -117,15 +116,6 @@ struct ErrorEvent {
     error: String,
 }
 
-pub fn spawn(
-    state: Arc<AppState>,
-    req: WholeFileOcrRequest,
-    job_id: Uuid,
-    token: CancellationToken,
-) {
-    spawn_inner(state, req, job_id, token, None);
-}
-
 pub fn spawn_with_settings(
     state: Arc<AppState>,
     req: WholeFileOcrRequest,
@@ -133,22 +123,10 @@ pub fn spawn_with_settings(
     token: CancellationToken,
     settings: config::NonSecretSettings,
 ) {
-    spawn_inner(state, req, job_id, token, Some(settings));
-}
-
-fn spawn_inner(
-    state: Arc<AppState>,
-    req: WholeFileOcrRequest,
-    job_id: Uuid,
-    token: CancellationToken,
-    settings: Option<config::NonSecretSettings>,
-) {
     // Progress labels and failure messages emitted below are shown verbatim
     // in the UI, so pin the language to the settings this job runs with —
     // a caller-supplied override never went through `config::load`.
-    if let Some(settings) = settings.as_ref() {
-        crate::i18n::set_language(settings.language.unwrap_or_default());
-    }
+    crate::i18n::set_language(settings.language.unwrap_or_default());
     tokio::spawn(async move {
         let outcome = run(Arc::clone(&state), req, job_id, token, settings).await;
         state.jobs.remove(job_id);
@@ -170,12 +148,8 @@ async fn run(
     req: WholeFileOcrRequest,
     job_id: Uuid,
     token: CancellationToken,
-    settings: Option<config::NonSecretSettings>,
+    settings: config::NonSecretSettings,
 ) -> AppResult<()> {
-    let settings = match settings {
-        Some(settings) => settings,
-        None => config::load(&state.data_dir)?,
-    };
     let secret_key = secret_key_for_provider(settings.provider);
     let secret = state.secrets.get(secret_key).await?;
     let job_id_str = job_id.to_string();
@@ -441,23 +415,28 @@ async fn run_paddle_document_direct(
         );
     };
 
-    let outcome = paddle_document::recognize_document(
-        &client,
-        endpoint.job_url,
-        paddle_token,
-        endpoint.model,
-        PathBuf::from(source_path),
-        "application/pdf",
-        &file_name,
-        Some(page_ranges),
-        paddle_document::document_payload(&settings.paddle_document_options),
-        pages_sorted.clone(),
-        PADDLE_POLL_INTERVAL,
-        document_poll_timeout(pages_sorted.len()),
-        &token,
-        &mut on_progress,
-    )
-    .await;
+    let outcome = match ocr::gate::acquire(Provider::Paddleocr, &token).await {
+        Ok(_permit) => {
+            paddle_document::recognize_document_with_retry(
+                &client,
+                endpoint.job_url,
+                paddle_token,
+                endpoint.model,
+                PathBuf::from(source_path),
+                "application/pdf",
+                &file_name,
+                Some(page_ranges),
+                paddle_document::document_payload(&settings.paddle_document_options),
+                pages_sorted.clone(),
+                PADDLE_POLL_INTERVAL,
+                document_poll_timeout(pages_sorted.len()),
+                &token,
+                &mut on_progress,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
 
     let mut results: Vec<PageResultPayload> = Vec::new();
     let mut errors: Vec<PageErrorPayload> = Vec::new();
@@ -546,16 +525,30 @@ async fn run_paddle_document_chunked(
 
     let chunk_output = match state
         .pdf
-        .build_chunks(
+        .build_chunks_cancellable(
             PathBuf::from(source_path),
             pages_sorted.clone(),
             source_size_bytes,
             source_page_count,
             chunk_config,
+            Some(token.clone()),
         )
         .await
     {
         Ok(out) => out,
+        Err(AppError::Cancelled(_)) => {
+            state.events.emit(
+                JobEventKind::Done,
+                DoneEvent {
+                    job_id: job_id_str,
+                    results: Vec::new(),
+                    errors: Vec::new(),
+                    cancelled: true,
+                    source: DoneSource::PaddleDocumentChunk,
+                },
+            );
+            return Ok(());
+        }
         Err(e) => {
             // Chunking failures (over-size single page, pdfium error, ...)
             // are hard config/runtime errors — emit them as one failed
@@ -641,7 +634,10 @@ async fn run_paddle_document_chunked(
         let chunk_total_for_progress = chunk_output.manifests.len();
         let base_done_for_progress = completed_so_far;
         let mut on_progress = move |chunk_done: u32, chunk_total: u32| {
-            let aggregate_done = base_done_for_progress.saturating_add(chunk_done.min(chunk_total));
+            let clamped_done = chunk_done.min(chunk_total).min(chunk_len);
+            let aggregate_done = base_done_for_progress
+                .saturating_add(clamped_done)
+                .min(total);
             state_for_progress.events.emit(
                 JobEventKind::Progress,
                 ProgressEvent {
@@ -666,23 +662,28 @@ async fn run_paddle_document_chunked(
             );
         };
 
-        let outcome = paddle_document::recognize_document(
-            &client,
-            endpoint.job_url,
-            paddle_token,
-            endpoint.model,
-            manifest.chunk_pdf_path.clone(),
-            "application/pdf",
-            &chunk_file_name,
-            Some(chunk_page_ranges),
-            paddle_document::document_payload(&settings.paddle_document_options),
-            chunk_local_pages,
-            PADDLE_POLL_INTERVAL,
-            document_poll_timeout(chunk_len as usize),
-            &token,
-            &mut on_progress,
-        )
-        .await;
+        let outcome = match ocr::gate::acquire(Provider::Paddleocr, &token).await {
+            Ok(_permit) => {
+                paddle_document::recognize_document_with_retry(
+                    &client,
+                    endpoint.job_url,
+                    paddle_token,
+                    endpoint.model,
+                    manifest.chunk_pdf_path.clone(),
+                    "application/pdf",
+                    &chunk_file_name,
+                    Some(chunk_page_ranges),
+                    paddle_document::document_payload(&settings.paddle_document_options),
+                    chunk_local_pages,
+                    PADDLE_POLL_INTERVAL,
+                    document_poll_timeout(chunk_len as usize),
+                    &token,
+                    &mut on_progress,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
 
         match outcome {
             Ok(chunk_results) => {
@@ -843,6 +844,10 @@ async fn run_one_page(
         }
     };
 
+    if token.is_cancelled() {
+        return PageOutcome::Cancelled;
+    }
+
     let prompt = settings.ocr_prompt.clone();
     let secret_ref: Option<&str> = secret.as_ref().as_deref();
     let ocr_call = ocr::recognize_with_retry(
@@ -856,10 +861,11 @@ async fn run_one_page(
         &token,
     );
     let recognized = tokio::select! {
-        r = ocr_call => r,
+        biased;
         _ = token.cancelled() => {
             return PageOutcome::Cancelled;
         }
+        r = ocr_call => r,
     };
 
     match recognized {
