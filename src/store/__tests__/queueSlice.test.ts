@@ -248,9 +248,10 @@ describe("restoreSnapshot", () => {
     const restored = target.getState();
     const before = source.getState();
     expect(restored.files.map((f) => f.id)).toEqual(["file-2", "file-1"]);
+    const restoredFile = restored.files.find((f) => f.id === "file-1");
     expect(restored.currentFileId).toBe("file-1");
-    expect(restored.currentPage).toBe(7);
-    expect(restored.pdfTotal).toBe(12);
+    expect(restoredFile?.currentPage).toBe(7);
+    expect(restoredFile?.pdfTotal).toBe(12);
     expect(restored.pageStates["file-1::7"]).toEqual(
       before.pageStates["file-1::7"],
     );

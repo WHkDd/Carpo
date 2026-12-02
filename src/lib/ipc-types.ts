@@ -140,13 +140,6 @@ export interface Rect {
   height: number;
 }
 
-export interface ArticleRequest {
-  id: string;
-  title: string;
-  num: number;
-  blocks: Rect[];
-}
-
 /** Reference to a block, scoped to a specific page within a file. Mirrors
  *  `jobs::grouped::BlockRef` in Rust. `order` is 1-based to match the labels
  *  shown on the canvas. */

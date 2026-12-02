@@ -64,7 +64,6 @@ export const zh = {
   "common.cancel": "取消",
   "common.close": "关闭",
   "common.confirm": "确定",
-  "common.copy": "复制",
   "common.delete": "删除",
   "common.hide": "隐藏",
   "common.none": "无",
@@ -81,7 +80,6 @@ export const zh = {
   "profile.fast": "快速",
 
   "settings.title": "设置",
-  "settings.closeDialog": "关闭设置",
   "settings.saveFailed": "保存失败：{message}",
   "settings.providerSection": "OCR 服务商",
   "settings.generalSection": "通用",
@@ -223,16 +221,12 @@ export const zh = {
 
   "queue.title": "队列",
   "queue.empty": "空",
-  "queue.count": "{count} 项",
   "queue.addFile": "添加文件",
   "queue.importPaddleJson": "导入 Paddle JSON",
   "queue.collapse": "隐藏队列",
   "queue.expand": "展开队列",
   "queue.more": "更多",
-  "queue.dropHintLine1": "添加文件",
-  "queue.dropHintLine2": "添加文件",
   "queue.remove": "从队列移除",
-  "queue.removeNamed": "从队列移除 {name}",
   "queue.loadFailed": "无法读取",
   "snapshot.menu": "进度快照",
   "snapshot.save": "保存进度",
@@ -342,7 +336,6 @@ export const zh = {
   "canvas.deleteBlocks": "删除版块",
   "canvas.deleteConfirmTitle": "删除选中的版块？",
   "canvas.deleteConfirmBody": "将删除 {count} 个版块。此操作不会删除原始图像。",
-  "canvas.dropHint": "将扫描件拖入此处，或使用顶栏「添加文件」",
   "canvas.dropTarget": "松开以导入",
   "canvas.previewFailed": "预览加载失败，切换文件或重新导入可重试",
 
@@ -431,7 +424,6 @@ export const zh = {
   "file.suffix.page": "第{page}页",
 
   "progress.preparing": "准备中",
-  "progress.pagesReady": "已就绪",
   "progress.running": "正在识别",
   "progress.finished": "完成",
   "progress.cancelling": "正在取消",
@@ -439,9 +431,6 @@ export const zh = {
   "progress.error": "出错",
   "progress.cancel": "取消",
   "progress.cancelFailed": "取消失败：{message}",
-  "progress.startingArticles": "准备中… 共 {count} 篇",
-  "progress.startingPages": "准备中… 共 {count} 页",
-  "progress.preparingEllipsis": "准备中…",
   "progress.detail.blocks": "共 {count} 块",
   "progress.detail.pages": "共 {count} 页",
   "progress.detail.articles": "共 {count} 篇",
@@ -463,7 +452,6 @@ export const zh = {
   "import.noExtension": "无扩展名",
   "import.clipboardFailed": "剪贴板导入失败：{message}",
 
-  "runtime.logDirDesktopOnly": "日志目录只在桌面版可用",
   "runtime.paddleJsonDesktopOnly": "Paddle JSON 导入只在桌面版可用",
   "runtime.layoutPdfDesktopOnly": "版式 PDF 导出只在桌面版可用",
   "runtime.markdownExportDesktopOnly": "Markdown 导出只在桌面版可用",
@@ -493,7 +481,6 @@ export const zh = {
   "doc.untitledArticle": "（无标题）",
 
   "paddleJson.title": "导入 Paddle JSON",
-  "paddleJson.closeDialog": "关闭导入对话框",
   "paddleJson.desc": "将 Paddle 的版面结果整理为横排阅读版，可直接导出 PDF 或 Markdown。",
   "paddleJson.analyzing": "正在分析 JSON 结构…",
   "paddleJson.readFailed": "读取失败：{message}",
@@ -583,7 +570,6 @@ export const en: Record<MessageKey, string> = {
   "common.cancel": "Cancel",
   "common.close": "Close",
   "common.confirm": "OK",
-  "common.copy": "Copy",
   "common.delete": "Delete",
   "common.hide": "Hide",
   "common.none": "None",
@@ -600,7 +586,6 @@ export const en: Record<MessageKey, string> = {
   "profile.fast": "Fast",
 
   "settings.title": "Settings",
-  "settings.closeDialog": "Close settings",
   "settings.saveFailed": "Save failed: {message}",
   "settings.providerSection": "OCR providers",
   "settings.generalSection": "General",
@@ -743,16 +728,12 @@ export const en: Record<MessageKey, string> = {
 
   "queue.title": "Queue",
   "queue.empty": "empty",
-  "queue.count": "{count} items",
   "queue.addFile": "Add files",
   "queue.importPaddleJson": "Import Paddle JSON",
   "queue.collapse": "Hide queue",
   "queue.expand": "Expand queue",
   "queue.more": "More",
-  "queue.dropHintLine1": "Add files",
-  "queue.dropHintLine2": "Add files",
   "queue.remove": "Remove from queue",
-  "queue.removeNamed": "Remove {name} from queue",
   "queue.loadFailed": "Unreadable",
   "snapshot.menu": "Progress snapshot",
   "snapshot.save": "Save progress",
@@ -863,7 +844,6 @@ export const en: Record<MessageKey, string> = {
   "canvas.deleteConfirmTitle": "Delete the selected blocks?",
   "canvas.deleteConfirmBody":
     "{count} blocks will be deleted. The source image is left untouched.",
-  "canvas.dropHint": "Drop scans here, or use “Add files” in the sidebar",
   "canvas.dropTarget": "Release to import",
   "canvas.previewFailed":
     "The preview could not be loaded — switch files or re-import to retry",
@@ -957,7 +937,6 @@ export const en: Record<MessageKey, string> = {
   "file.suffix.page": "page-{page}",
 
   "progress.preparing": "Preparing",
-  "progress.pagesReady": "Ready",
   "progress.running": "Recognizing",
   "progress.finished": "Done",
   "progress.cancelling": "Cancelling",
@@ -965,9 +944,6 @@ export const en: Record<MessageKey, string> = {
   "progress.error": "Failed",
   "progress.cancel": "Cancel",
   "progress.cancelFailed": "Cancel failed: {message}",
-  "progress.startingArticles": "Preparing… {count} articles",
-  "progress.startingPages": "Preparing… {count} pages",
-  "progress.preparingEllipsis": "Preparing…",
   "progress.detail.blocks": "{count} blocks",
   "progress.detail.pages": "{count} pages",
   "progress.detail.articles": "{count} articles",
@@ -989,7 +965,6 @@ export const en: Record<MessageKey, string> = {
   "import.noExtension": "no extension",
   "import.clipboardFailed": "Clipboard import failed: {message}",
 
-  "runtime.logDirDesktopOnly": "The log directory is only available in the desktop app",
   "runtime.paddleJsonDesktopOnly":
     "Paddle JSON import is only available in the desktop app",
   "runtime.layoutPdfDesktopOnly":
@@ -1025,7 +1000,6 @@ export const en: Record<MessageKey, string> = {
   "doc.untitledArticle": "(untitled)",
 
   "paddleJson.title": "Import Paddle JSON",
-  "paddleJson.closeDialog": "Close import dialog",
   "paddleJson.desc":
     "Turns Paddle layout results into a horizontal reading version, exportable as PDF or Markdown.",
   "paddleJson.analyzing": "Analyzing the JSON structure…",

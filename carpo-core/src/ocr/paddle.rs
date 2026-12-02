@@ -20,11 +20,17 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
+use super::openai::{is_transient_body_error, is_transient_send_error};
 use crate::error::{AppError, AppResult};
 
 const PROVIDER: &str = "paddleocr";
 pub const DEFAULT_JOB_URL: &str = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs";
 pub const DEFAULT_MODEL: &str = "PaddleOCR-VL-1.6";
+/// Upper bound on downloaded Paddle JSONL result bodies to prevent unbounded
+/// memory allocation from runaway/hostile endpoints while still accommodating
+/// large 800-page layout chunks.
+pub(super) const MAX_RESULT_BODY_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_CONSECUTIVE_POLL_FAILURES: u32 = 5;
 
 /// `data` is `Option` because Baidu's error responses (e.g. `10010` "queue
 /// full") sometimes omit it or send `null` — with a required `T` those
@@ -32,7 +38,7 @@ pub const DEFAULT_MODEL: &str = "PaddleOCR-VL-1.6";
 /// `code`, turning a retryable API error into an opaque non-retryable
 /// "parse: ..." error.
 #[derive(Deserialize)]
-struct Envelope<T> {
+pub(super) struct Envelope<T> {
     #[serde(default)]
     code: i32,
     #[serde(default)]
@@ -41,23 +47,24 @@ struct Envelope<T> {
 }
 
 impl<T> Envelope<T> {
-    fn into_data(self, stage: &str) -> AppResult<T> {
+    pub(super) fn into_data(self, provider_prefix: &str, stage: &str) -> AppResult<T> {
         if self.code != 0 {
-            return Err(ocr_err(
+            return Err(paddle_err(
+                provider_prefix,
                 stage,
                 format!("code {} {}", self.code, self.msg.unwrap_or_default()),
                 is_api_code_retryable(self.code),
             ));
         }
         self.data
-            .ok_or_else(|| ocr_err(stage, "response missing data", false))
+            .ok_or_else(|| paddle_err(provider_prefix, stage, "response missing data", false))
     }
 }
 
 #[derive(Deserialize)]
-struct SubmitData {
+pub(super) struct SubmitData {
     #[serde(rename = "jobId")]
-    job_id: String,
+    pub(super) job_id: String,
 }
 
 #[derive(Deserialize)]
@@ -70,9 +77,9 @@ struct PollData {
 }
 
 #[derive(Deserialize, Default)]
-struct ResultUrl {
+pub(super) struct ResultUrl {
     #[serde(rename = "jsonUrl", default)]
-    json_url: Option<String>,
+    pub(super) json_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -101,24 +108,112 @@ struct Markdown {
 /// Documented retryable Baidu API codes (in addition to standard 429 / 5xx).
 /// `500` is "system error, retry later"; `10010` is "task submission queue
 /// full, retry later". All other documented codes are user-input failures.
-fn is_api_code_retryable(code: i32) -> bool {
+pub(super) fn is_api_code_retryable(code: i32) -> bool {
     matches!(code, 500 | 10010)
 }
 
-fn http_retryable(status: reqwest::StatusCode) -> bool {
+pub(super) fn http_retryable(status: reqwest::StatusCode) -> bool {
     status.as_u16() == 429 || status.is_server_error()
 }
 
-fn ocr_err(stage: &str, msg: impl Into<String>, retryable: bool) -> AppError {
+pub(super) fn paddle_err(
+    provider_prefix: &str,
+    stage: &str,
+    msg: impl Into<String>,
+    retryable: bool,
+) -> AppError {
     AppError::Ocr {
-        provider: format!("{PROVIDER}/{stage}"),
+        provider: format!("{provider_prefix}/{stage}"),
         message: msg.into(),
         retryable,
     }
 }
 
-fn truncate(s: &str, n: usize) -> String {
+fn ocr_err(stage: &str, msg: impl Into<String>, retryable: bool) -> AppError {
+    paddle_err(PROVIDER, stage, msg, retryable)
+}
+
+pub(super) fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+pub(super) async fn race_cancel<T, Fut>(
+    cancel: &CancellationToken,
+    stage: &str,
+    fut: Fut,
+) -> AppResult<T>
+where
+    Fut: std::future::Future<Output = AppResult<T>>,
+{
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AppError::Cancelled(stage.into())),
+        res = fut => res,
+    }
+}
+
+/// Shared bounded download for Paddle's `resultUrl.jsonUrl`. Validates the
+/// server-supplied URL against the active SSRF policy (`check_endpoint`),
+/// respects `cancel` while streaming chunks, and caps total bytes at
+/// [`MAX_RESULT_BODY_BYTES`].
+pub(super) async fn fetch_result_body(
+    client: &reqwest::Client,
+    json_url: &str,
+    provider_prefix: &str,
+    cancel: &CancellationToken,
+) -> AppResult<String> {
+    super::check_endpoint(json_url)?;
+    race_cancel(cancel, "paddle result", async {
+        let mut resp = client.get(json_url).send().await.map_err(|e| {
+            paddle_err(
+                provider_prefix,
+                "result",
+                format!("network: {e}"),
+                is_transient_send_error(&e),
+            )
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(paddle_err(
+                provider_prefix,
+                "result",
+                format!("HTTP {status}"),
+                http_retryable(status),
+            ));
+        }
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_RESULT_BODY_BYTES {
+                return Err(paddle_err(
+                    provider_prefix,
+                    "result",
+                    format!("result body exceeds {} MB limit", MAX_RESULT_BODY_BYTES / (1024 * 1024)),
+                    false,
+                ));
+            }
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            paddle_err(
+                provider_prefix,
+                "result",
+                format!("body: {e}"),
+                is_transient_body_error(&e),
+            )
+        })? {
+            if buf.len().saturating_add(chunk.len()) > MAX_RESULT_BODY_BYTES {
+                return Err(paddle_err(
+                    provider_prefix,
+                    "result",
+                    format!("result body exceeds {} MB limit", MAX_RESULT_BODY_BYTES / (1024 * 1024)),
+                    false,
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        String::from_utf8(buf)
+            .map_err(|e| paddle_err(provider_prefix, "result", format!("utf8: {e}"), false))
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -152,7 +247,12 @@ pub async fn recognize(
         model
     };
 
-    let job_id = submit(client, job_url, token, model, image_bytes).await?;
+    let job_id = race_cancel(
+        cancel,
+        "paddle submit",
+        submit(client, job_url, token, model, image_bytes),
+    )
+    .await?;
     let json_url = poll(
         client,
         job_url,
@@ -163,7 +263,7 @@ pub async fn recognize(
         cancel,
     )
     .await?;
-    fetch_result(client, &json_url).await
+    fetch_result(client, &json_url, cancel).await
 }
 
 async fn submit(
@@ -199,7 +299,7 @@ async fn submit(
             ocr_err(
                 "submit",
                 format!("network: {e}"),
-                e.is_timeout() || e.is_connect(),
+                is_transient_send_error(&e),
             )
         })?;
 
@@ -213,11 +313,14 @@ async fn submit(
         ));
     }
 
-    let env: Envelope<SubmitData> = resp
-        .json()
-        .await
-        .map_err(|e| ocr_err("submit", format!("parse: {e}"), false))?;
-    Ok(env.into_data("submit")?.job_id)
+    let env: Envelope<SubmitData> = resp.json().await.map_err(|e| {
+        ocr_err(
+            "submit",
+            format!("parse: {e}"),
+            is_transient_body_error(&e),
+        )
+    })?;
+    Ok(env.into_data(PROVIDER, "submit")?.job_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -230,12 +333,6 @@ async fn poll(
     overall_timeout: Duration,
     cancel: &CancellationToken,
 ) -> AppResult<String> {
-    // A single transient network blip or 5xx shouldn't discard the whole
-    // job — `recognize_with_retry` reacting to it would resubmit the image
-    // and re-queue from scratch. Tolerate a handful of consecutive
-    // transient failures before giving up.
-    const MAX_CONSECUTIVE_TRANSIENT_FAILURES: u32 = 5;
-
     let url = format!("{job_url}/{job_id}");
     let start = Instant::now();
     let auth = format!("Bearer {token}");
@@ -248,7 +345,7 @@ async fn poll(
             return Err(ocr_err("poll", "timeout waiting for job to finish", false));
         }
 
-        match poll_once(client, &url, &auth).await {
+        match race_cancel(cancel, "paddle poll", poll_once(client, &url, &auth)).await {
             Ok(PollOutcome::Pending) => {
                 consecutive_failures = 0;
             }
@@ -258,7 +355,7 @@ async fn poll(
             }
             Err(e) if e.is_retryable() => {
                 consecutive_failures += 1;
-                if consecutive_failures >= MAX_CONSECUTIVE_TRANSIENT_FAILURES {
+                if consecutive_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
                     return Err(e);
                 }
             }
@@ -269,10 +366,11 @@ async fn poll(
         // sleep against cancellation so a user-driven cancel doesn't wait
         // out the full interval (or, worse, poll_timeout).
         tokio::select! {
-            _ = tokio::time::sleep(interval) => {}
+            biased;
             _ = cancel.cancelled() => {
                 return Err(AppError::Cancelled("paddle poll".into()));
             }
+            _ = tokio::time::sleep(interval) => {}
         }
     }
 }
@@ -293,7 +391,7 @@ async fn poll_once(client: &reqwest::Client, url: &str, auth: &str) -> AppResult
             ocr_err(
                 "poll",
                 format!("network: {e}"),
-                e.is_timeout() || e.is_connect(),
+                is_transient_send_error(&e),
             )
         })?;
     let status = resp.status();
@@ -304,11 +402,14 @@ async fn poll_once(client: &reqwest::Client, url: &str, auth: &str) -> AppResult
             http_retryable(status),
         ));
     }
-    let env: Envelope<PollData> = resp
-        .json()
-        .await
-        .map_err(|e| ocr_err("poll", format!("parse: {e}"), false))?;
-    let data = env.into_data("poll")?;
+    let env: Envelope<PollData> = resp.json().await.map_err(|e| {
+        ocr_err(
+            "poll",
+            format!("parse: {e}"),
+            is_transient_body_error(&e),
+        )
+    })?;
+    let data = env.into_data(PROVIDER, "poll")?;
 
     match data.state.as_str() {
         "done" => {
@@ -325,26 +426,12 @@ async fn poll_once(client: &reqwest::Client, url: &str, auth: &str) -> AppResult
     }
 }
 
-async fn fetch_result(client: &reqwest::Client, json_url: &str) -> AppResult<String> {
-    let resp = client.get(json_url).send().await.map_err(|e| {
-        ocr_err(
-            "result",
-            format!("network: {e}"),
-            e.is_timeout() || e.is_connect(),
-        )
-    })?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(ocr_err(
-            "result",
-            format!("HTTP {status}"),
-            http_retryable(status),
-        ));
-    }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| ocr_err("result", format!("body: {e}"), false))?;
+async fn fetch_result(
+    client: &reqwest::Client,
+    json_url: &str,
+    cancel: &CancellationToken,
+) -> AppResult<String> {
+    let body = fetch_result_body(client, json_url, PROVIDER, cancel).await?;
 
     let mut parts: Vec<String> = Vec::new();
     for line in body.lines() {

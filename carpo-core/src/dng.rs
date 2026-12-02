@@ -102,10 +102,11 @@ fn decode_preview(buf: &[u8]) -> AppResult<DynamicImage> {
 
     let make = tiff.ascii(&ifd0, TAG_MAKE).unwrap_or_default();
     if !make.trim().eq_ignore_ascii_case(SUPPORTED_MAKE) {
+        let unknown = crate::tr!("未知来源", "unknown source");
         return Err(AppError::Image(crate::trf!(
             "目前只支持 iPhone 原生 DNG（ProRAW）。这个文件来自「{}」，请先转成 JPEG 或 TIFF 再导入。",
             "Only native iPhone DNG (ProRAW) is supported. This file came from \"{}\" — convert it to JPEG or TIFF before importing.",
-            if make.trim().is_empty() { "未知来源" } else { make.trim() }
+            if make.trim().is_empty() { unknown } else { make.trim() }
         )));
     }
 
@@ -119,7 +120,7 @@ fn decode_preview(buf: &[u8]) -> AppResult<DynamicImage> {
     previews.sort_by_key(|p| std::cmp::Reverse(u64::from(p.width) * u64::from(p.height)));
 
     let orientation = scalar(&tiff, &ifd0, TAG_ORIENTATION).unwrap_or(1);
-    let mut best_rejected: Option<&Preview> = None;
+    let mut best_rejected: Option<(u32, u32)> = None;
 
     for preview in &previews {
         // Tag dimensions are a hint for ranking; the decoder is the authority,
@@ -129,18 +130,22 @@ fn decode_preview(buf: &[u8]) -> AppResult<DynamicImage> {
             continue;
         };
         if image.width().max(image.height()) < MIN_PREVIEW_LONG_EDGE {
-            best_rejected.get_or_insert(preview);
+            let dims = (image.width(), image.height());
+            best_rejected = match best_rejected {
+                Some((bw, bh)) if u64::from(bw) * u64::from(bh) >= u64::from(dims.0) * u64::from(dims.1) => Some((bw, bh)),
+                _ => Some(dims),
+            };
             continue;
         }
         return Ok(apply_orientation(image, orientation));
     }
 
     Err(match best_rejected {
-        Some(p) => AppError::Image(crate::trf!(
+        Some((w, h)) => AppError::Image(crate::trf!(
             "该 DNG 只内嵌了 {}x{} 的缩略图，分辨率不足以识别。请改用原始 JPEG 或 TIFF。",
             "This DNG only embeds a {}x{} thumbnail, too low-resolution to recognize. Use the original JPEG or TIFF instead.",
-            p.width,
-            p.height
+            w,
+            h
         )),
         None => AppError::Image(
             crate::tr!(

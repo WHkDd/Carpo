@@ -4,7 +4,7 @@ use crate::{
     error::{AppError, AppResult},
     jobs::{EventBus, JobRegistry},
     pdf::PdfWorker,
-    secrets::{EmptySecretProvider, SecretProvider},
+    secrets::SecretProvider,
 };
 
 /// Application-wide shared state. All fields are `Send + Sync` by their own
@@ -34,6 +34,10 @@ impl AppState {
             .timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(15))
             .pool_idle_timeout(Duration::from_secs(90))
+            // Disallow automatic redirects so a validated https:// endpoint
+            // cannot 302/307 to loopback or private metadata addresses under
+            // NetworkFacing SSRF policy.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AppError::Internal(format!("http client: {e}")))?;
         Ok(Self {
@@ -44,9 +48,5 @@ impl AppState {
             data_dir,
             secrets,
         })
-    }
-
-    pub fn new_without_secrets(data_dir: PathBuf) -> AppResult<Self> {
-        Self::new(data_dir, Arc::new(EmptySecretProvider))
     }
 }

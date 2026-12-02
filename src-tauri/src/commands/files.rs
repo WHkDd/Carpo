@@ -8,7 +8,10 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use carpo_core::{
     error::{AppError, AppResult},
-    image::{encode_rgba_png, load_from_disk, rotate_quarter_png, supported_extensions},
+    image::{
+        encode_rgba_png, load_from_disk, pack_binary_image, rotate_quarter_png,
+        supported_extensions,
+    },
     pdf::{clamp_preview_dimensions, encode_preview_jpeg},
 };
 
@@ -34,21 +37,17 @@ const CLIPBOARD_CONTENT_UNAVAILABLE: &str =
 /// coordinate space out from under saved blocks.
 #[tauri::command]
 pub async fn load_raster_image(path: String) -> AppResult<Response> {
-    let img = tokio::task::spawn_blocking(move || load_from_disk(&PathBuf::from(path)))
-        .await
-        .map_err(|e| AppError::Internal(format!("blocking join: {e}")))??;
-    let width = img.width();
-    let height = img.height();
-    let bytes =
-        tokio::task::spawn_blocking(move || encode_preview_jpeg(clamp_preview_dimensions(img)))
-            .await
-            .map_err(|e| AppError::Internal(format!("blocking join: {e}")))??;
+    let (width, height, bytes) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let img = load_from_disk(&PathBuf::from(path))?;
+        let width = img.width();
+        let height = img.height();
+        let bytes = encode_preview_jpeg(clamp_preview_dimensions(img))?;
+        Ok((width, height, bytes))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("blocking join: {e}")))??;
 
-    let mut out = Vec::with_capacity(8 + bytes.len());
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&bytes);
-    Ok(Response::new(out))
+    Ok(Response::new(pack_binary_image(width, height, &bytes)))
 }
 
 /// Which of `paths` still exist as regular files, in order. Used when a
@@ -56,8 +55,10 @@ pub async fn load_raster_image(path: String) -> AppResult<Response> {
 /// that moved since must show up as unreadable instead of failing silently
 /// the first time it is opened. A plain `is_file` per path — no decode.
 #[tauri::command]
-pub fn paths_exist(paths: Vec<String>) -> Vec<bool> {
-    paths.iter().map(|p| Path::new(p).is_file()).collect()
+pub async fn paths_exist(paths: Vec<String>) -> AppResult<Vec<bool>> {
+    tokio::task::spawn_blocking(move || paths.iter().map(|p| Path::new(p).is_file()).collect())
+        .await
+        .map_err(|e| AppError::Internal(format!("blocking join: {e}")))
 }
 
 /// Writes `path` turned a quarter turn to a new PNG in the scratch dir and
@@ -68,10 +69,6 @@ pub fn paths_exist(paths: Vec<String>) -> Vec<bool> {
 #[tauri::command]
 pub async fn rotate_image(app: AppHandle, path: String, clockwise: bool) -> AppResult<String> {
     let dir = clipboard_import_dir(&app)?;
-    let png =
-        tokio::task::spawn_blocking(move || rotate_quarter_png(&PathBuf::from(path), clockwise))
-            .await
-            .map_err(|e| AppError::Internal(format!("blocking join: {e}")))??;
     let target = dir.join(format!(
         "rotated-{}-{}.png",
         SystemTime::now()
@@ -80,7 +77,13 @@ pub async fn rotate_image(app: AppHandle, path: String, clockwise: bool) -> AppR
             .unwrap_or(0),
         uuid::Uuid::new_v4().simple()
     ));
-    write_atomic(&target, &png)?;
+    let target_for_write = target.clone();
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let png = rotate_quarter_png(&PathBuf::from(path), clockwise)?;
+        write_atomic(&target_for_write, &png)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("blocking join: {e}")))??;
     Ok(target.to_string_lossy().into_owned())
 }
 
@@ -137,14 +140,6 @@ pub async fn import_clipboard_image(app: AppHandle) -> AppResult<Option<Clipboar
         Err(error) => return Err(AppError::Internal(format!("read clipboard image: {error}"))),
     };
 
-    let width = image.width();
-    let height = image.height();
-    let rgba = image.rgba().to_vec();
-
-    let png = tokio::task::spawn_blocking(move || encode_rgba_png(width, height, &rgba))
-        .await
-        .map_err(|e| AppError::Internal(format!("blocking join: {e}")))??;
-
     let name = format!(
         "clipboard-{}-{}.png",
         SystemTime::now()
@@ -154,8 +149,13 @@ pub async fn import_clipboard_image(app: AppHandle) -> AppResult<Option<Clipboar
         uuid::Uuid::new_v4().simple()
     );
     let target = dir.join(&name);
-
-    write_atomic(&target, &png)?;
+    let target_for_write = target.clone();
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let png = encode_rgba_png(image.width(), image.height(), image.rgba())?;
+        write_atomic(&target_for_write, &png)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("blocking join: {e}")))??;
 
     Ok(Some(ClipboardImageImport {
         path: target.to_string_lossy().into_owned(),

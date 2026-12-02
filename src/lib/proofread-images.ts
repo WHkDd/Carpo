@@ -18,7 +18,11 @@ import { t } from "@/i18n";
 import { logError } from "@/lib/runtime";
 import { ACTIVE_PREVIEW_DPI } from "@/lib/ocr-profile";
 import { articleRectsByPage } from "@/lib/article-bbox";
-import { encodeRegionAsJpegBase64, type CaptureRect } from "@/lib/capture";
+import {
+  encodeBitmapRegionAsJpegBase64,
+  type CaptureRect,
+  type Size,
+} from "@/lib/capture";
 import { appErrorMessage, type FileEntry } from "@/lib/ipc-types";
 import { loadRasterImage, renderPage } from "@/lib/tauri";
 import { proofreadKeyFor, type ProofreadTarget } from "@/lib/proofread";
@@ -100,47 +104,80 @@ export interface CaptureDeps {
  * run again. Reading through costs one render for a page that is not already
  * cached, and costs the canvas nothing.
  */
+interface DecodedPage {
+  bitmap: ImageBitmap;
+  sourceSize: Size;
+}
+
 export async function captureProofreadImages(
   plans: ProofreadImagePlan[],
   { file, cache }: CaptureDeps
 ): Promise<Map<string, string[]>> {
   const byKey = new Map<string, string[]>();
-  // One fetch per page, however many crops come off it.
-  const blobs = new Map<number, Blob | null>();
+  // One fetch and one bitmap decode per page, however many crops come off it.
+  const decodedPages = new Map<number, DecodedPage | null>();
 
-  for (const plan of plans) {
-    let blob = blobs.get(plan.page);
-    if (blob === undefined) {
-      blob = await pageBlob(file, plan.page, cache);
-      blobs.set(plan.page, blob);
+  try {
+    for (const plan of plans) {
+      let decoded = decodedPages.get(plan.page);
+      if (decoded === undefined) {
+        const fetched = await pageSource(file, plan.page, cache);
+        if (!fetched) {
+          decoded = null;
+        } else {
+          try {
+            const bitmap = await createImageBitmap(fetched.blob);
+            decoded = {
+              bitmap,
+              sourceSize: { width: fetched.width, height: fetched.height },
+            };
+          } catch (err) {
+            void logError(
+              `proofread capture could not decode page ${plan.page} of ${file.path}: ${appErrorMessage(err)}`
+            );
+            decoded = null;
+          }
+        }
+        decodedPages.set(plan.page, decoded);
+      }
+      if (!decoded) continue;
+      try {
+        const image = encodeBitmapRegionAsJpegBase64(
+          decoded.bitmap,
+          plan.crop,
+          { sourceSize: decoded.sourceSize }
+        ).base64;
+        const existing = byKey.get(plan.key);
+        if (existing) existing.push(image);
+        else byKey.set(plan.key, [image]);
+      } catch (err) {
+        // Text-only for this unit. Logged, not surfaced: the proofread still
+        // runs, and a modal about a crop would be noise in the middle of an
+        // action the user asked for.
+        void logError(
+          `proofread capture failed for ${plan.key} on page ${plan.page}: ${appErrorMessage(err)}`
+        );
+      }
     }
-    if (!blob) continue;
-    try {
-      const image = await encodeRegionAsJpegBase64(blob, plan.crop);
-      const existing = byKey.get(plan.key);
-      if (existing) existing.push(image);
-      else byKey.set(plan.key, [image]);
-    } catch (err) {
-      // Text-only for this unit. Logged, not surfaced: the proofread still
-      // runs, and a modal about a crop would be noise in the middle of an
-      // action the user asked for.
-      void logError(
-        `proofread capture failed for ${plan.key} on page ${plan.page}: ${appErrorMessage(err)}`
-      );
+    return byKey;
+  } finally {
+    for (const entry of decodedPages.values()) {
+      entry?.bitmap.close?.();
     }
   }
-  return byKey;
 }
 
-/** The page's bitmap, from the cache when it is there and from a render when
- *  it is not. `null` on failure — the caller degrades to text only. */
-async function pageBlob(
+/** The page's bitmap and native dimensions, from the cache when present and
+ *  from a render when not. `null` on failure — the caller degrades to text only. */
+async function pageSource(
   file: FileEntry,
   page: number,
   cache: PageBitmapCache
-): Promise<Blob | null> {
+): Promise<{ blob: Blob; width: number; height: number } | null> {
   const cached = cache.get(file.id, page, ACTIVE_PREVIEW_DPI);
-  if (cached) return cached.blob;
+  if (cached) {
+    return { blob: cached.blob, width: cached.width, height: cached.height };
+  }
   try {
     const fetched =
       file.kind === "pdf"
@@ -151,7 +188,11 @@ async function pageBlob(
             purpose: "preview",
           })
         : await loadRasterImage(file.path);
-    return fetched.blob;
+    return {
+      blob: fetched.blob,
+      width: fetched.width,
+      height: fetched.height,
+    };
   } catch (err) {
     void logError(
       `proofread capture could not load page ${page} of ${file.path}: ${appErrorMessage(err)}`

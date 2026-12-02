@@ -13,11 +13,13 @@ import {
 } from "@/i18n";
 import {
   deleteSecret as ipcDeleteSecret,
+  getKeyStatus as ipcGetKeyStatus,
   getSecret as ipcGetSecret,
   listProviderModels as ipcListProviderModels,
   setSecret as ipcSetSecret,
   setSettings as ipcSetSettings,
 } from "@/lib/tauri";
+import { isImeCommit } from "@/lib/ime";
 import {
   getThemePreference,
   setThemePreference,
@@ -76,7 +78,6 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
   // OCR run, so it is also the only place that can tell the rest of the UI
   // which credentials exist. See `credentialPresence` in the settings slice.
   const mergeCredentialPresence = useStore((s) => s.mergeCredentialPresence);
-  const bumpCredentialRevision = useStore((s) => s.bumpCredentialRevision);
 
   const [draft, setDraft] = useState<NonSecretSettings>(committed);
   const [tab, setTab] = useState<TabId>(committed.provider);
@@ -150,17 +151,31 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
     setSaveError(null);
     let cancelled = false;
     (async () => {
-      const entries = await Promise.all(
-        (Object.values(PROVIDER_SECRET_KEY) as SecretKey[]).map(async (k) => {
-          try {
-            return [k, await ipcGetSecret(k)] as const;
-          } catch {
-            return [k, false] as const;
-          }
-        })
-      );
+      let presence: Record<SecretKey, boolean>;
+      if (!isTauriRuntime()) {
+        try {
+          presence = await ipcGetKeyStatus();
+        } catch {
+          presence = {
+            paddle_token: false,
+            openai_key: false,
+            openrouter_key: false,
+            openai_compatible_key: false,
+          };
+        }
+      } else {
+        const entries = await Promise.all(
+          (Object.values(PROVIDER_SECRET_KEY) as SecretKey[]).map(async (k) => {
+            try {
+              return [k, await ipcGetSecret(k)] as const;
+            } catch {
+              return [k, false] as const;
+            }
+          })
+        );
+        presence = Object.fromEntries(entries) as Record<SecretKey, boolean>;
+      }
       if (cancelled) return;
-      const presence = Object.fromEntries(entries) as Record<SecretKey, boolean>;
       setSecretPresent(presence);
       mergeCredentialPresence(presence);
     })();
@@ -173,13 +188,15 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
   // walking away from the dialog has to put the committed language back. The
   // theme preview gets the same treatment.
   const closeAndRevertLanguage = useCallback(() => {
+    if (saving) return;
     applyLanguage(languageOnOpenRef.current);
     setThemePreference(themeOnOpenRef.current);
     onClose();
-  }, [onClose]);
+  }, [onClose, saving]);
 
   // Esc to close, ⌘S to save.
   const trySave = useCallback(async () => {
+    if (saving) return;
     setSaving(true);
     setSaveError(null);
     try {
@@ -202,34 +219,29 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
       // Presence is now known for every key we just touched — publish it so
       // the status bar updates without anyone re-reading the Keychain.
       mergeCredentialPresence(written);
-      // Any cache keyed on credentials (the proofread model list) must see
-      // this write — presence alone is a boolean and misses "key A replaced
-      // with key B".
-      if (Object.keys(written).length > 0) {
-        bumpCredentialRevision();
-      }
       onClose();
     } catch (e) {
       setSaveError(appErrorMessage(e));
     } finally {
       setSaving(false);
     }
-  }, [draft, secretEdits, setCommitted, mergeCredentialPresence, bumpCredentialRevision, onClose]);
+  }, [draft, secretEdits, saving, setCommitted, mergeCredentialPresence, onClose]);
 
   useEffect(() => {
     if (!open) return;
     const handler = (e: KeyboardEvent) => {
+      if (isImeCommit(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         closeAndRevertLanguage();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        void trySave();
+        if (!saving) void trySave();
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [open, closeAndRevertLanguage, trySave]);
+  }, [open, saving, closeAndRevertLanguage, trySave]);
 
   const refreshModels = useCallback(
     async (provider: Provider) => {
@@ -306,8 +318,9 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
           <button
             type="button"
             onClick={closeAndRevertLanguage}
+            disabled={saving}
             aria-label={t("common.close")}
-            className="grid h-7 w-7 place-items-center rounded-md text-foreground-muted transition-colors hover:bg-surface-2 hover:text-foreground"
+            className="grid h-7 w-7 place-items-center rounded-md text-foreground-muted transition-colors hover:bg-surface-2 hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -366,8 +379,12 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
                 <p className="text-xs text-foreground-subtle">
                   {t("settings.agentInstallNote")}
                 </p>
-                <Field label={t("settings.agentInstructions")}>
+                <Field
+                  label={t("settings.agentInstructions")}
+                  htmlFor="settings-agent-instructions"
+                >
                   <textarea
+                    id="settings-agent-instructions"
                     readOnly
                     value={t("settings.agentPaste", { path: discoveryPath })}
                     aria-label={t("settings.agentInstructions")}
@@ -773,8 +790,9 @@ function ProviderPanel({
 
       <div className="space-y-4">
         {provider === "paddleocr" && (
-          <Field label="Endpoint">
+          <Field label="Endpoint" htmlFor="settings-paddle-url">
             <input
+              id="settings-paddle-url"
               type="text"
               value={draft.paddle_url}
               onChange={(e) =>
@@ -787,8 +805,9 @@ function ProviderPanel({
         )}
 
         {provider === "openai_compatible" && (
-          <Field label="Base URL">
+          <Field label="Base URL" htmlFor="settings-compat-base-url">
             <input
+              id="settings-compat-base-url"
               type="text"
               value={draft.openai_compatible_base_url}
               onChange={(e) =>
@@ -803,9 +822,13 @@ function ProviderPanel({
           </Field>
         )}
 
-        <Field label={provider === "paddleocr" ? "Token" : "API Key"}>
+        <Field
+          label={provider === "paddleocr" ? "Token" : "API Key"}
+          htmlFor={`settings-secret-${provider}`}
+        >
           <div className="flex gap-1.5">
             <input
+              id={`settings-secret-${provider}`}
               type={revealed ? "text" : "password"}
               value={secretInputValue}
               onChange={(e) => onSecretEdit(e.target.value)}
@@ -838,9 +861,10 @@ function ProviderPanel({
           </div>
         </Field>
 
-        <Field label={t("settings.model")}>
+        <Field label={t("settings.model")} htmlFor={`settings-model-${provider}`}>
           <div className="flex items-center justify-between">
             <select
+              id={`settings-model-${provider}`}
               value={modelValue}
               onChange={(e) => setModelValue(e.target.value)}
               className="h-8 flex-1 rounded border border-border bg-background px-2 text-[13px] text-foreground focus:border-transparent focus:outline focus:outline-2 focus:outline-primary"
@@ -1149,6 +1173,11 @@ function NumberSetting({
   step: number;
   onChange: (next: number) => void;
 }) {
+  const [raw, setRaw] = useState<string>(String(value));
+  useEffect(() => {
+    setRaw(String(value));
+  }, [value]);
+
   return (
     <label className="flex flex-col gap-1.5">
       <span className="text-[12px] font-medium text-foreground-muted">
@@ -1156,12 +1185,16 @@ function NumberSetting({
       </span>
       <input
         type="number"
-        value={value}
+        value={raw}
         step={step}
         onChange={(e) => {
-          const next = Number(e.target.value);
+          const text = e.target.value;
+          setRaw(text);
+          if (text.trim() === "") return;
+          const next = Number(text);
           if (Number.isFinite(next)) onChange(next);
         }}
+        onBlur={() => setRaw(String(value))}
         className="h-8 rounded border border-border bg-background px-2 font-mono text-[12px] text-foreground focus:border-transparent focus:outline focus:outline-2 focus:outline-primary"
       />
     </label>
@@ -1202,13 +1235,20 @@ function modelOptions(
 
 interface FieldProps {
   label: string;
+  htmlFor?: string;
   children: React.ReactNode;
 }
 
-function Field({ label, children }: FieldProps) {
+function Field({ label, htmlFor, children }: FieldProps) {
   return (
     <div className="flex flex-col gap-1.5">
-      <label className="text-[13px] font-medium text-foreground">{label}</label>
+      {htmlFor ? (
+        <label htmlFor={htmlFor} className="text-[13px] font-medium text-foreground">
+          {label}
+        </label>
+      ) : (
+        <span className="text-[13px] font-medium text-foreground">{label}</span>
+      )}
       {children}
     </div>
   );
@@ -1229,8 +1269,9 @@ function PromptPanel({ value, onChange }: PromptPanelProps) {
       <p className="mb-5 text-[13px] text-foreground-muted">
         {t("settings.promptDesc")}
       </p>
-      <Field label={t("settings.promptField")}>
+      <Field label={t("settings.promptField")} htmlFor="settings-ocr-prompt">
         <textarea
+          id="settings-ocr-prompt"
           value={value}
           onChange={(e) => onChange(e.target.value)}
           placeholder={defaultOcrPrompt()}
@@ -1293,8 +1334,12 @@ function ProofreadPanel({
         {t("settings.proofreadTab")}
       </h3>
       <div className="space-y-4">
-        <Field label={t("settings.proofreadProvider")}>
+        <Field
+          label={t("settings.proofreadProvider")}
+          htmlFor="settings-proofread-provider"
+        >
           <select
+            id="settings-proofread-provider"
             value={provider ?? ""}
             onChange={(e) =>
               setDraft((d) => ({
@@ -1312,16 +1357,20 @@ function ProofreadPanel({
               </option>
             ))}
           </select>
-          {draft.proofread_provider === "paddleocr" && (
+          {effectiveProvider === "paddleocr" && (
             <div className="text-[11px] text-destructive">
               {t("settings.proofreadProviderNote")}
             </div>
           )}
         </Field>
 
-        <Field label={t("settings.proofreadModel")}>
+        <Field
+          label={t("settings.proofreadModel")}
+          htmlFor="settings-proofread-model"
+        >
           <div className="flex items-center justify-between">
             <select
+              id="settings-proofread-model"
               value={draft.proofread_model}
               onChange={(e) =>
                 setDraft((d) => ({ ...d, proofread_model: e.target.value }))
@@ -1360,8 +1409,12 @@ function ProofreadPanel({
           )}
         </Field>
 
-        <Field label={t("settings.proofreadPromptTitle")}>
+        <Field
+          label={t("settings.proofreadPromptTitle")}
+          htmlFor="settings-proofread-prompt"
+        >
           <textarea
+            id="settings-proofread-prompt"
             value={draft.proofread_prompt}
             onChange={(e) =>
               setDraft((d) => ({ ...d, proofread_prompt: e.target.value }))

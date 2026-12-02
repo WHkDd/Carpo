@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::{
     extract::{Multipart, Path as AxumPath, State},
@@ -13,6 +13,30 @@ use crate::{
     app_state::{FileRecord, ServerState},
     error::ServerResult,
 };
+
+/// Removes an in-progress upload directory on early error or client disconnect
+/// (future cancellation) unless disarmed once registered in `ServerState`.
+struct UploadDirGuard {
+    dir: Option<PathBuf>,
+}
+
+impl UploadDirGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.dir.take().expect("upload dir guard already disarmed")
+    }
+}
+
+impl Drop for UploadDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,12 +67,13 @@ pub async fn upload_file(
             .to_ascii_lowercase();
         let kind = match ext.as_str() {
             "pdf" => FileKind::Pdf,
-            "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" => FileKind::Image,
+            "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "dng" => FileKind::Image,
             _ => return Err(AppError::Image(format!("unsupported format: {ext}")).into()),
         };
         let id = Uuid::new_v4();
         let dir = state.data_dir.join("uploads").join(id.to_string());
         tokio::fs::create_dir_all(&dir).await?;
+        let mut dir_guard = UploadDirGuard::new(dir.clone());
         let path = dir.join(&name);
         // Stream chunk-by-chunk instead of `field.bytes()`, which buffers the
         // entire upload (up to `MAX_UPLOAD_BYTES` = 256 MB) in memory before
@@ -63,13 +88,12 @@ pub async fn upload_file(
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
+        let owned_dir = dir_guard.disarm();
         state.insert_file(
             id,
             FileRecord {
-                dir,
+                dir: owned_dir,
                 path,
-                name: name.clone(),
-                ext: ext.clone(),
                 kind,
             },
         );
@@ -131,14 +155,15 @@ pub async fn rotate_file(
     // The previous source is left in the file's dir rather than deleted: an
     // OCR job started from the old record may still be about to read it.
     // `delete_file` and the startup `reset_uploads_dir` reclaim the whole dir.
-    state.insert_file(
-        file_id,
-        FileRecord {
-            path: target,
-            ext: "png".to_string(),
-            ..record
-        },
-    );
+    // Swap atomically under the registry lock so a racing `delete_file` is
+    // never resurrected with a dangling path.
+    let updated = state.update_file(file_id, |entry| {
+        entry.path = target.clone();
+    });
+    if !updated {
+        let _ = tokio::fs::remove_file(&target).await;
+        return Err(AppError::FileNotFound(file_id.to_string()).into());
+    }
     Ok(Json(true))
 }
 

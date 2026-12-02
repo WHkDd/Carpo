@@ -43,7 +43,7 @@ pub async fn get_secret(
     key: SecretKey,
     secrets: State<'_, Arc<KeychainSecretProvider>>,
 ) -> AppResult<bool> {
-    Ok(secrets.get(key).await?.is_some())
+    Ok(secrets.get(key).await?.is_some_and(|v| !v.is_empty()))
 }
 
 #[tauri::command]
@@ -52,6 +52,11 @@ pub async fn set_secret(
     value: String,
     secrets: State<'_, Arc<KeychainSecretProvider>>,
 ) -> AppResult<()> {
+    if value.is_empty() {
+        return Err(carpo_core::error::AppError::Config(
+            carpo_core::tr!("密钥不能为空", "Secret value must not be empty").into(),
+        ));
+    }
     secrets.set(key, value).await
 }
 
@@ -70,14 +75,19 @@ pub async fn get_settings<R: Runtime>(app: AppHandle<R>) -> AppResult<NonSecretS
 
 #[tauri::command]
 pub async fn set_settings(app: AppHandle, s: NonSecretSettings) -> AppResult<()> {
-    let previous = config::load(&app)?;
+    // Allow overwriting a corrupt settings.json on disk rather than failing
+    // before `config::save` can repair it.
+    let previous_bridge = config::load(&app)
+        .ok()
+        .map(|p| p.agent_bridge_enabled)
+        .unwrap_or(false);
     app.state::<crate::agent_bridge::AgentBridge>()
         .set_enabled(&app, s.agent_bridge_enabled)
         .map_err(carpo_core::error::AppError::Config)?;
     if let Err(error) = config::save(&app, &s) {
         let _ = app
             .state::<crate::agent_bridge::AgentBridge>()
-            .set_enabled(&app, previous.agent_bridge_enabled);
+            .set_enabled(&app, previous_bridge);
         return Err(error);
     }
     // Keep the native shell (window chrome, menus, dialogs) on the same theme

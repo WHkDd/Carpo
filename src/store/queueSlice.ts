@@ -8,6 +8,8 @@ import type { SettingsSlice } from "./settingsSlice";
 import type { JobSlice } from "./jobSlice";
 import type { RestorableSnapshot } from "@/lib/session-snapshot";
 import type { QueueView } from "@/lib/queue-view";
+import { isTauriRuntime } from "@/lib/runtime";
+import { deleteUploadedFile } from "@/lib/tauri";
 
 export interface QueueSlice extends QueueView {
   files: FileEntry[];
@@ -26,12 +28,9 @@ export interface QueueSlice extends QueueView {
   moveQueueFiles: (ids: string[], targetId: string, after?: boolean) => void;
   removeFiles: (ids: string[], displayOrder?: string[]) => void;
   currentFileId: string | null;
-  pdfTotal: number;
-  currentPage: number;
   addFile: (entry: FileEntry) => void;
   removeFile: (id: string) => void;
   setCurrent: (id: string | null) => void;
-  setPdfTotal: (id: string, pdfTotal: number) => void;
   setCurrentPage: (id: string, page: number) => void;
   prevPage: () => void;
   nextPage: () => void;
@@ -93,10 +92,11 @@ export const createQueueSlice: StateCreator<
   selectQueueFile: (id, visibleIds, additive = false, range = false) =>
     set((state) => {
       const visible = [...new Set(visibleIds)];
+      const visibleSet = new Set(visible);
       const at = visible.indexOf(id);
       if (at < 0) return;
       const selected = new Set(
-        state.selectedQueueFileIds.filter((key) => visible.includes(key)),
+        state.selectedQueueFileIds.filter((key) => visibleSet.has(key)),
       );
       if (range) {
         const anchor = visible.indexOf(
@@ -123,10 +123,6 @@ export const createQueueSlice: StateCreator<
         : (state.selectedQueueFileIds[0] ?? null);
       if (state.currentFileId !== current) state.selectedArticleIds = [];
       state.currentFileId = current;
-      syncCurrentPageFields(
-        state,
-        state.files.find((file) => file.id === current) ?? null,
-      );
     }),
   setQueueStarred: (ids, starred) =>
     set((state) => {
@@ -146,13 +142,22 @@ export const createQueueSlice: StateCreator<
       const order = reorderedQueue(displayed, ids, targetId, after);
       if (order) state.manualQueueFileIds = order;
     }),
-  removeFiles: (ids, displayOrder) =>
+  removeFiles: (ids, displayOrder) => {
+    const serverUploadIds: string[] = [];
     set((state) => {
-      removeQueuedFiles(state, new Set(ids), displayOrder);
-    }),
+      const idSet = new Set(ids);
+      if (!isTauriRuntime()) {
+        for (const file of state.files) {
+          if (idSet.has(file.id) && file.path && file.path === file.id) {
+            serverUploadIds.push(file.path);
+          }
+        }
+      }
+      removeQueuedFiles(state, idSet, displayOrder);
+    });
+    for (const uploadId of serverUploadIds) void deleteUploadedFile(uploadId);
+  },
   currentFileId: null,
-  pdfTotal: 1,
-  currentPage: 1,
   addFile: (entry) =>
     set((state) => {
       const normalized = normalizeFileEntry(entry);
@@ -167,12 +172,20 @@ export const createQueueSlice: StateCreator<
       state.currentFileId = activeFile.id;
       state.selectedQueueFileIds = [activeFile.id];
       state.queueSelectionAnchor = activeFile.id;
-      syncCurrentPageFields(state, activeFile);
     }),
-  removeFile: (id) =>
+  removeFile: (id) => {
+    let serverUploadId: string | null = null;
     set((state) => {
+      if (!isTauriRuntime()) {
+        const file = state.files.find((f) => f.id === id);
+        if (file?.path && file.path === file.id) {
+          serverUploadId = file.path;
+        }
+      }
       removeQueuedFiles(state, new Set([id]));
-    }),
+    });
+    if (serverUploadId) void deleteUploadedFile(serverUploadId);
+  },
   setCurrent: (id) =>
     set((state) => {
       if (state.currentFileId !== id) state.selectedArticleIds = [];
@@ -182,19 +195,6 @@ export const createQueueSlice: StateCreator<
         state.selectedQueueFileIds = [id];
         state.queueSelectionAnchor = id;
       }
-      const file = state.files.find((entry) => entry.id === id) ?? null;
-      syncCurrentPageFields(state, file);
-    }),
-  setPdfTotal: (id, pdfTotal) =>
-    set((state) => {
-      const file = state.files.find((entry) => entry.id === id);
-      if (!file) return;
-
-      file.pdfTotal = normalizeTotal(pdfTotal);
-      file.currentPage = clampPage(file.currentPage ?? 1, file.pdfTotal);
-      if (state.currentFileId === id) {
-        syncCurrentPageFields(state, file);
-      }
     }),
   setCurrentPage: (id, page) =>
     set((state) => {
@@ -202,9 +202,6 @@ export const createQueueSlice: StateCreator<
       if (!file) return;
 
       file.currentPage = clampPage(page, file.pdfTotal ?? 1);
-      if (state.currentFileId === id) {
-        syncCurrentPageFields(state, file);
-      }
     }),
   prevPage: () =>
     set((state) => {
@@ -217,7 +214,6 @@ export const createQueueSlice: StateCreator<
         (file.currentPage ?? 1) - 1,
         file.pdfTotal ?? 1,
       );
-      syncCurrentPageFields(state, file);
     }),
   nextPage: () =>
     set((state) => {
@@ -230,7 +226,6 @@ export const createQueueSlice: StateCreator<
         (file.currentPage ?? 1) + 1,
         file.pdfTotal ?? 1,
       );
-      syncCurrentPageFields(state, file);
     }),
   setFilePayload: (id, payload, payloadPage) =>
     set((state) => {
@@ -300,7 +295,6 @@ export const createQueueSlice: StateCreator<
         state.selectedQueueFileIds = [current.id];
         state.queueSelectionAnchor = current.id;
         state.selectedArticleIds = [];
-        syncCurrentPageFields(state, current);
       }
     });
     return { added: restored.size, skipped };
@@ -375,16 +369,16 @@ function removeQueuedFiles(
     state.queueSelectionAnchor = null;
   if (!removedCurrent) return;
   const remaining = displayed.filter((file) => !ids.has(file.id));
+  const selectedSet = new Set(state.selectedQueueFileIds);
   const replacement =
-    remaining.find((file) => state.selectedQueueFileIds.includes(file.id)) ??
+    remaining.find((file) => selectedSet.has(file.id)) ??
     displayed.slice(currentIndex + 1).find((file) => !ids.has(file.id)) ??
-    remaining.at(-1) ??
+    remaining[remaining.length - 1] ??
     null;
   state.currentFileId = replacement?.id ?? null;
   state.selectedArticleIds = [];
   if (replacement && !state.selectedQueueFileIds.length)
     state.selectedQueueFileIds = [replacement.id];
-  syncCurrentPageFields(state, replacement);
 }
 
 function normalizeFileEntry(entry: FileEntry): FileEntry {
@@ -402,14 +396,6 @@ function normalizeTotal(pdfTotal: number): number {
 
 function clampPage(page: number, pdfTotal: number): number {
   return Math.min(normalizeTotal(pdfTotal), Math.max(1, Math.floor(page)));
-}
-
-function syncCurrentPageFields(
-  state: QueueSlice,
-  file: FileEntry | null,
-): void {
-  state.currentPage = file?.currentPage ?? 1;
-  state.pdfTotal = file?.pdfTotal ?? 1;
 }
 
 export function manualQueueFiles(

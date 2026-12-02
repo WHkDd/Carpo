@@ -10,18 +10,157 @@ use std::{
     sync::Arc,
 };
 
-use axum::Router;
+use axum::{
+    body::Body,
+    http::{header, Request, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    Json, Router,
+};
 use carpo_core::state::AppState as CoreState;
 use tower_http::{services::ServeDir, trace::TraceLayer};
 
 use crate::{app_state::ServerState, secrets_store::SecretsStore};
+
+#[derive(Clone)]
+struct RequestGuard {
+    loopback_only: bool,
+    allowed_origins: Arc<Vec<String>>,
+    allowed_hosts: Arc<Vec<String>>,
+}
+
+impl RequestGuard {
+    fn from_env(loopback_only: bool) -> Self {
+        let parse_list = |name: &str| {
+            env::var(name)
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        };
+        Self {
+            loopback_only,
+            allowed_origins: Arc::new(parse_list("CARPO_ALLOWED_ORIGINS")),
+            allowed_hosts: Arc::new(parse_list("CARPO_ALLOWED_HOSTS")),
+        }
+    }
+
+    fn check(&self, headers: &axum::http::HeaderMap) -> Result<(), &'static str> {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(|h| h.trim().to_ascii_lowercase());
+
+        if let Some(ref host_val) = host {
+            let host_only = strip_host_port(host_val);
+            if !self.allowed_hosts.is_empty()
+                && !self
+                    .allowed_hosts
+                    .iter()
+                    .any(|h| h == host_val || h == host_only)
+            {
+                return Err("disallowed Host header");
+            }
+            if self.loopback_only
+                && self.allowed_hosts.is_empty()
+                && !is_loopback_host(host_only)
+            {
+                return Err("disallowed Host header for loopback binding");
+            }
+        }
+
+        if let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            let origin = origin_raw.trim().trim_end_matches('/').to_ascii_lowercase();
+            if self.allowed_origins.iter().any(|allowed| allowed == &origin) {
+                return Ok(());
+            }
+            let Some(origin_authority) = origin_authority(&origin) else {
+                return Err("invalid Origin header");
+            };
+            let Some(ref host_val) = host else {
+                return Err("missing Host header for Origin check");
+            };
+            if origin_authority != host_val.as_str() {
+                return Err("cross-origin request rejected");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn strip_host_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &host[..end + 2];
+        }
+    }
+    host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+fn origin_authority(origin: &str) -> Option<&str> {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    (!authority.is_empty()).then_some(authority)
+}
+
+async fn guard_requests(
+    axum::extract::State(guard): axum::extract::State<RequestGuard>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if req.uri().path().starts_with("/api/") {
+        if let Err(reason) = guard.check(req.headers()) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": reason })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+async fn shutdown_signal(core: Arc<CoreState>) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received SIGINT, shutting down"),
+        _ = terminate => tracing::info!("received SIGTERM, shutting down"),
+    }
+    for entry in core.jobs.list() {
+        if let Ok(id) = uuid::Uuid::parse_str(&entry.job_id) {
+            core.jobs.cancel(id);
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "carpo_server=info,tower_http=info".into()),
+                .unwrap_or_else(|_| "carpo_server=info,carpo_core=info,tower_http=info".into()),
         )
         .init();
 
@@ -31,10 +170,13 @@ async fn main() -> anyhow::Result<()> {
     let static_dir = env::var_os("CARPO_STATIC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("dist"));
-    let port = env::var("CARPO_PORT")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-        .unwrap_or(8787);
+    let port: u16 = match env::var("CARPO_PORT") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("CARPO_PORT is not a valid port number: {raw}"))?,
+        _ => 8787,
+    };
     // Loopback by default; exposing the service is an explicit decision.
     //
     // None of the API surface is authenticated: `PUT /api/settings/secrets`
@@ -45,6 +187,15 @@ async fn main() -> anyhow::Result<()> {
     // `CARPO_BIND=0.0.0.0` because a container's own network namespace is the
     // boundary there — publish its port only to a network you trust.
     let bind = env::var("CARPO_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let ip: IpAddr = bind
+        .parse()
+        .map_err(|_| anyhow::anyhow!("CARPO_BIND is not an IP address: {bind}"))?;
+    let addr = SocketAddr::new(ip, port);
+
+    // Bind the listening socket *before* wiping `uploads/` so launching a
+    // second instance against an active data dir fails with EADDRINUSE instead
+    // of deleting the running server's live uploads.
+    let listener = tokio::net::TcpListener::bind(addr).await?;
 
     // The upload registry (`ServerState::files`) is in-memory only, so a
     // restart orphans whatever is still under `uploads/` — no id survives to
@@ -56,19 +207,17 @@ async fn main() -> anyhow::Result<()> {
 
     let secrets = Arc::new(SecretsStore::open(data_dir.join("secrets.json"))?);
     let core = Arc::new(CoreState::new(data_dir.clone(), secrets.clone())?);
+    let core_for_shutdown = Arc::clone(&core);
     let state = ServerState::new(core, data_dir, secrets);
+    let guard = RequestGuard::from_env(ip.is_loopback());
 
     let app = Router::new()
         .merge(routes::router())
         .fallback_service(ServeDir::new(static_dir))
+        .layer(middleware::from_fn_with_state(guard, guard_requests))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
-    let ip: IpAddr = bind
-        .parse()
-        .map_err(|_| anyhow::anyhow!("CARPO_BIND is not an IP address: {bind}"))?;
-    let addr = SocketAddr::new(ip, port);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     if !ip.is_loopback() {
         tracing::warn!(
             "carpo-server is listening on {ip}, which is reachable from other hosts. \
@@ -77,7 +226,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     tracing::info!("carpo-server listening on http://{addr}");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(core_for_shutdown))
+        .await?;
     Ok(())
 }
 
@@ -523,6 +674,128 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "a multi-megabyte proofread body must reach validate, not be cut off as a 413"
         );
+    }
+
+    #[test]
+    fn request_guard_rejects_cross_origin_and_dns_rebinding_hosts() {
+        let loopback = RequestGuard {
+            loopback_only: true,
+            allowed_origins: Arc::new(Vec::new()),
+            allowed_hosts: Arc::new(Vec::new()),
+        };
+
+        let mut ok_headers = axum::http::HeaderMap::new();
+        ok_headers.insert(header::HOST, "127.0.0.1:8787".parse().unwrap());
+        ok_headers.insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
+        assert!(loopback.check(&ok_headers).is_ok());
+
+        let mut xorigin = axum::http::HeaderMap::new();
+        xorigin.insert(header::HOST, "127.0.0.1:8787".parse().unwrap());
+        xorigin.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(loopback.check(&xorigin).is_err());
+
+        let mut rebind = axum::http::HeaderMap::new();
+        rebind.insert(header::HOST, "rebind.evil.example:8787".parse().unwrap());
+        assert!(loopback.check(&rebind).is_err());
+
+        let allowlisted = RequestGuard {
+            loopback_only: true,
+            allowed_origins: Arc::new(vec!["https://trusted.example".into()]),
+            allowed_hosts: Arc::new(vec!["carpo.internal".into()]),
+        };
+        let mut trusted = axum::http::HeaderMap::new();
+        trusted.insert(header::HOST, "carpo.internal:8787".parse().unwrap());
+        trusted.insert(header::ORIGIN, "https://trusted.example".parse().unwrap());
+        assert!(allowlisted.check(&trusted).is_ok());
+    }
+
+    #[tokio::test]
+    async fn models_endpoint_honors_requested_provider_without_taking_caller_urls() {
+        let Some((app, _data_dir)) = test_app() else {
+            eprintln!(
+                "skipping models_endpoint_honors_requested_provider_without_taking_caller_urls: pdfium library is not available"
+            );
+            return;
+        };
+
+        // Persisted provider is OpenAI (default); switching to Paddle in the
+        // draft request without sending a secret must list Paddle models
+        // instead of failing because OpenAI has no stored key.
+        let mut draft = request_json(
+            app.clone(),
+            Method::GET,
+            "/api/settings",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(draft["provider"], "openai");
+        draft["provider"] = json!("paddleocr");
+
+        let models = request_json(
+            app,
+            Method::POST,
+            "/api/ocr/models",
+            Some(json!({ "settings": draft })),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(models, json!(carpo_core::ocr::PADDLE_MODELS));
+    }
+
+    #[test]
+    fn secrets_store_keeps_in_memory_state_unchanged_when_persist_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // Pointing the store path at an existing directory guarantees atomic
+        // rename fails, so `set()` must return an error without mutating RAM.
+        let blocker = dir.path().join("blocked-secrets");
+        std::fs::create_dir(&blocker).unwrap();
+
+        let store = SecretsStore::open(dir.path().join("real.json")).unwrap();
+        store
+            .set(carpo_core::secrets::SecretKey::OpenaiKey, "sk-1".into())
+            .unwrap();
+        assert!(store.status()[&carpo_core::secrets::SecretKey::OpenaiKey]);
+
+        let broken = SecretsStore::open(dir.path().join("other.json")).unwrap();
+        // Replace target path with a directory before saving.
+        std::fs::create_dir(dir.path().join("other.json")).unwrap();
+        let err = broken.set(carpo_core::secrets::SecretKey::OpenaiKey, "sk-2".into());
+        assert!(err.is_err());
+        assert!(!broken.status()[&carpo_core::secrets::SecretKey::OpenaiKey]);
+    }
+
+    #[tokio::test]
+    async fn rejected_upload_cleans_up_temporary_upload_directory() {
+        let Some((app, data_dir)) = test_app() else {
+            eprintln!("skipping rejected_upload_cleans_up_temporary_upload_directory: pdfium library is not available");
+            return;
+        };
+        const BOUNDARY: &str = "carpo-bad-ext-boundary";
+        let body = format!(
+            "--{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\nhello\r\n--{BOUNDARY}--\r\n"
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/files")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={BOUNDARY}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let uploads_dir = data_dir.path().join("uploads");
+        if uploads_dir.exists() {
+            assert_eq!(std::fs::read_dir(&uploads_dir).unwrap().count(), 0);
+        }
     }
 
     async fn post_json(app: Router, uri: &str, body: &Value) -> Response {

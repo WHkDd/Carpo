@@ -38,12 +38,3 @@ pub type SecretFuture<'a> = Pin<Box<dyn Future<Output = AppResult<Option<String>
 pub trait SecretProvider: Send + Sync {
     fn get<'a>(&'a self, key: SecretKey) -> SecretFuture<'a>;
 }
-
-#[derive(Debug, Default)]
-pub struct EmptySecretProvider;
-
-impl SecretProvider for EmptySecretProvider {
-    fn get<'a>(&'a self, _key: SecretKey) -> SecretFuture<'a> {
-        Box::pin(async { Ok(None) })
-    }
-}

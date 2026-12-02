@@ -40,8 +40,25 @@ $archive = Join-Path $cacheDir $asset
 $extractDir = Join-Path $cacheDir ($asset -replace "\.tgz$", "")
 $sharedOutputDir = Join-Path $cacheDir $outputArch
 $outputDir = Join-Path $pdfiumDir $outputArch
+$dest = Join-Path $outputDir $outputName
+$versionStamp = Join-Path $outputDir ".version"
 
-New-Item -ItemType Directory -Force -Path $cacheDir, $extractDir, $sharedOutputDir, $outputDir | Out-Null
+if ((Test-Path $dest) -and (Test-Path $versionStamp) -and ((Get-Content $versionStamp -Raw).Trim() -eq $version)) {
+  Write-Output $dest
+  exit 0
+}
+
+New-Item -ItemType Directory -Force -Path $cacheDir, $sharedOutputDir, $outputDir | Out-Null
+
+$sharedDest = Join-Path $sharedOutputDir $outputName
+if (Test-Path $sharedDest) {
+  Copy-Item -Force $sharedDest $dest
+  Set-Content -NoNewline -Path $versionStamp -Value $version
+  Write-Output $dest
+  exit 0
+}
+
+New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
 
 if (-not (Test-Path $archive)) {
   Invoke-WebRequest -Uri $url -OutFile $archive
@@ -89,9 +106,7 @@ if (-not (Test-Path $source)) {
   throw "expected $libPath in $asset"
 }
 
-$sharedDest = Join-Path $sharedOutputDir $outputName
 Copy-Item -Force $source $sharedDest
-
-$dest = Join-Path $outputDir $outputName
 Copy-Item -Force $sharedDest $dest
+Set-Content -NoNewline -Path $versionStamp -Value $version
 Write-Output $dest

@@ -290,4 +290,19 @@ describe("findBlockIndexForSuggestion", () => {
       findBlockIndexForSuggestion(broken, { before: "巳", context_before: "本埠新聞，" })
     ).toBe(0);
   });
+
+  it("prefers a later block matching context_before + before over an earlier bare before match", () => {
+    const multi: LayoutPage = {
+      index: 1,
+      width: 100,
+      height: 100,
+      blocks: [
+        { label: "text", text: "甲欄：巳時出發。", bbox: [0, 0, 1, 1] },
+        { label: "text", text: "本埠新聞，巳於昨日到達。", bbox: [0, 0, 1, 1] },
+      ],
+    };
+    expect(
+      findBlockIndexForSuggestion(multi, { before: "巳", context_before: "本埠新聞，" })
+    ).toBe(1);
+  });
 });

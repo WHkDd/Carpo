@@ -217,11 +217,11 @@ describe("queue search", () => {
     activateQueueSearchHit(useStore.getState(), pageHit);
     expect(useStore.getState()).toMatchObject({
       currentFileId: "a",
-      currentPage: 7,
       recognitionMode: "whole_file",
       selectedQueueFileIds: ["a"],
       editingLayoutBlock: { a: { page: 7, index: 3 } },
     });
+    expect(useStore.getState().files.find((f) => f.id === "a")?.currentPage).toBe(7);
     s.addBlock("a", 4, {
       id: "box",
       x: 1,
@@ -238,7 +238,6 @@ describe("queue search", () => {
     )!.hits[0]!;
     activateQueueSearchHit(useStore.getState(), articleHit);
     expect(useStore.getState()).toMatchObject({
-      currentPage: 4,
       recognitionMode: "grouped",
       selectedArticleIds: ["story"],
       editingLayoutBlock: { a: null },
@@ -248,5 +247,6 @@ describe("queue search", () => {
         },
       },
     });
+    expect(useStore.getState().files.find((f) => f.id === "a")?.currentPage).toBe(4);
   });
 });

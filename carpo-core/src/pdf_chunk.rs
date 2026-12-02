@@ -26,6 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use pdfium_render::prelude::{PdfDocument, Pdfium};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
 use crate::ocr::paddle_document::pages_to_ranges_string;
@@ -198,6 +199,32 @@ pub fn build_chunks(
     source_page_count: u32,
     config: &ChunkConfig,
 ) -> AppResult<Vec<ChunkManifest>> {
+    build_chunks_cancellable(
+        pdfium,
+        source_path,
+        requested_pages,
+        output_dir,
+        source_size_bytes,
+        source_page_count,
+        config,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_chunks_cancellable(
+    pdfium: &Pdfium,
+    source_path: &Path,
+    requested_pages: &[u32],
+    output_dir: &Path,
+    source_size_bytes: u64,
+    source_page_count: u32,
+    config: &ChunkConfig,
+    cancel: Option<&CancellationToken>,
+) -> AppResult<Vec<ChunkManifest>> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::Cancelled("pdf chunking cancelled".into()));
+    }
     validate_requested_pages(requested_pages)?;
     let batches = plan_chunk_page_batches(
         requested_pages,
@@ -219,6 +246,7 @@ pub fn build_chunks(
             output_dir,
             &batch,
             config,
+            cancel,
             &mut counter,
             &mut out,
         )?;
@@ -226,15 +254,20 @@ pub fn build_chunks(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_one(
     pdfium: &Pdfium,
     source: &PdfDocument<'_>,
     output_dir: &Path,
     batch: &[u32],
     config: &ChunkConfig,
+    cancel: Option<&CancellationToken>,
     counter: &mut u32,
     out: &mut Vec<ChunkManifest>,
 ) -> AppResult<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::Cancelled("pdf chunking cancelled".into()));
+    }
     if batch.is_empty() {
         return Ok(());
     }
@@ -251,6 +284,9 @@ fn build_one(
         .map_err(|e| AppError::Pdf(format!("copy pages {ranges}: {e}")))?;
     doc.save_to_file(&path)
         .map_err(|e| AppError::Pdf(format!("save {}: {e}", path.display())))?;
+    // Release the PDFium document before checking size or recursing so
+    // bisection never stacks multiple ancestor documents in RAM.
+    drop(doc);
 
     let size_bytes = fs::metadata(&path)
         .map_err(|e| AppError::Internal(format!("stat {}: {e}", path.display())))?
@@ -261,11 +297,12 @@ fn build_one(
         // doesn't accumulate dead bytes during recursion.
         let _ = fs::remove_file(&path);
         if batch.len() == 1 {
-            return Err(AppError::Config(format!(
-                "page {} alone extracts to {:.1} MB which exceeds Paddle's {} MB multipart limit; please pre-compress the source PDF",
+            return Err(AppError::Config(crate::trf!(
+                "第 {} 页单独拆分后体积为 {:.1} MB，超过 Paddle {:.1} MB 上传上限，请先压缩原 PDF。",
+                "page {} alone extracts to {:.1} MB which exceeds Paddle's {:.1} MB multipart limit; please pre-compress the source PDF",
                 batch[0],
                 size_bytes as f64 / 1_048_576.0,
-                config.multipart_limit_bytes / 1_048_576,
+                config.multipart_limit_bytes as f64 / 1_048_576.0,
             )));
         }
         // Roll back the counter for the discarded id so chunk ids stay
@@ -273,8 +310,8 @@ fn build_one(
         *counter -= 1;
         let mid = batch.len() / 2;
         let (left, right) = batch.split_at(mid);
-        build_one(pdfium, source, output_dir, left, config, counter, out)?;
-        build_one(pdfium, source, output_dir, right, config, counter, out)?;
+        build_one(pdfium, source, output_dir, left, config, cancel, counter, out)?;
+        build_one(pdfium, source, output_dir, right, config, cancel, counter, out)?;
         return Ok(());
     }
 
@@ -489,7 +526,10 @@ mod pdfium_tests {
                 }
             }
             Err(AppError::Config(msg)) => {
-                assert!(msg.contains("multipart limit"), "msg: {msg}");
+                assert!(
+                    msg.contains("multipart limit") || msg.contains("上传上限"),
+                    "msg: {msg}"
+                );
             }
             Err(other) => panic!("unexpected error: {other:?}"),
         }

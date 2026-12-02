@@ -32,7 +32,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
 use image::DynamicImage;
-use tokio::sync::{Mutex, OnceCell};
+use parking_lot::Mutex;
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::grouped::FileKind;
@@ -188,6 +189,9 @@ impl PageLoader {
     }
 
     async fn load_image(&self, cancel: &CancellationToken) -> AppResult<Arc<DynamicImage>> {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled("image load".into()));
+        }
         let init = self.image_bitmap.get_or_try_init(|| async {
             let path = self.path.clone();
             let img = tokio::task::spawn_blocking(move || crate::image::load_from_disk(&path))
@@ -197,8 +201,9 @@ impl PageLoader {
         });
 
         let arc = tokio::select! {
-            r = init => r?,
+            biased;
             _ = cancel.cancelled() => return Err(AppError::Cancelled("image load".into())),
+            r = init => r?,
         };
         Ok(Arc::clone(arc))
     }
@@ -208,15 +213,18 @@ impl PageLoader {
         page: u32,
         cancel: &CancellationToken,
     ) -> AppResult<Arc<DynamicImage>> {
-        if let Some(img) = self.pdf_cache.lock().await.get(page) {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled("pdf page render".into()));
+        }
+        if let Some(img) = self.pdf_cache.lock().get(page) {
             return Ok(img);
         }
 
-        // Find or create the in-flight cell for this page. `Weak` means we
-        // never have to reap stale entries: the slot self-evicts once the
-        // last waiter drops its `Arc<OnceCell>`.
+        // Find or create the in-flight cell for this page, pruning dead Weak
+        // slots so long multi-hundred-page runs don't retain stale map keys.
         let cell: Arc<OnceCell<Arc<DynamicImage>>> = {
-            let mut in_flight = self.pdf_in_flight.lock().await;
+            let mut in_flight = self.pdf_in_flight.lock();
+            in_flight.retain(|_, weak| weak.strong_count() > 0);
             match in_flight.get(&page).and_then(Weak::upgrade) {
                 Some(existing) => existing,
                 None => {
@@ -251,11 +259,15 @@ impl PageLoader {
         });
 
         let arc = tokio::select! {
-            r = init => r?,
+            biased;
             _ = cancel.cancelled() => return Err(AppError::Cancelled("pdf page render".into())),
+            r = init => r?,
         };
 
-        self.pdf_cache.lock().await.insert(page, Arc::clone(arc));
+        let mut cache = self.pdf_cache.lock();
+        if !cache.map.contains_key(&page) {
+            cache.insert(page, Arc::clone(arc));
+        }
         Ok(Arc::clone(arc))
     }
 }

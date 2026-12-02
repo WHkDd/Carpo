@@ -219,14 +219,19 @@ pub fn load(data_dir: &Path) -> AppResult<NonSecretSettings> {
 }
 
 pub fn save(data_dir: &Path, s: &NonSecretSettings) -> AppResult<()> {
-    i18n::set_language(s.language.unwrap_or_default());
     fs::create_dir_all(data_dir)
         .map_err(|e| AppError::Config(format!("settings dir {}: {e}", data_dir.display())))?;
     let path = data_dir.join(STORE_FILE);
     let raw = serde_json::to_vec_pretty(s)
         .map_err(|e| AppError::Config(format!("settings encode: {e}")))?;
-    fs::write(&path, raw)
-        .map_err(|e| AppError::Config(format!("settings save {}: {e}", path.display())))
+    let mut tmp = tempfile::NamedTempFile::new_in(data_dir)
+        .map_err(|e| AppError::Config(format!("settings temp {}: {e}", data_dir.display())))?;
+    std::io::Write::write_all(&mut tmp, &raw)
+        .map_err(|e| AppError::Config(format!("settings save {}: {e}", path.display())))?;
+    tmp.persist(&path)
+        .map_err(|e| AppError::Config(format!("settings save {}: {}", path.display(), e.error)))?;
+    i18n::set_language(s.language.unwrap_or_default());
+    Ok(())
 }
 
 #[cfg(test)]

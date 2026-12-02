@@ -86,6 +86,7 @@ export function ProofreadReviewPanel({
   const stale =
     review.status === "pending" && review.error === undefined &&
     (targetGone || liveText !== review.baseText);
+  const verdictsDisabled = review.status === "applied" || stale;
   const appliedCount = appliedSuggestionCount(suggestions);
   const undoBlocked =
     review.status === "applied" &&
@@ -184,13 +185,15 @@ export function ProofreadReviewPanel({
 
   const setVerdict = useCallback(
     (index: number, verdict: "accepted" | "rejected") => {
+      if (verdictsDisabled) return;
       setSuggestionVerdict(fileId, targetKey, index, verdict);
     },
-    [fileId, targetKey, setSuggestionVerdict]
+    [fileId, targetKey, setSuggestionVerdict, verdictsDisabled]
   );
 
   const beginEdit = useCallback(
     (index: number) => {
+      if (verdictsDisabled) return;
       // Seed with the current proposed text so a hand edit starts from the
       // suggestion, not from scratch.
       const suggestion = suggestions[index];
@@ -202,7 +205,7 @@ export function ProofreadReviewPanel({
       );
       setEditIndex(index);
     },
-    [suggestions]
+    [suggestions, verdictsDisabled]
   );
 
   const commitEdit = useCallback(() => {
@@ -230,6 +233,9 @@ export function ProofreadReviewPanel({
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (isImeCommit(e) || e.defaultPrevented || e.metaKey || e.ctrlKey) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -262,17 +268,17 @@ export function ProofreadReviewPanel({
       } else if (e.key === "k" || e.key === "K") {
         move(-1);
       } else if (e.key === "a" || e.key === "A") {
-        if (selectedIndex !== null) {
+        if (selectedIndex !== null && !verdictsDisabled) {
           e.preventDefault();
           setVerdict(selectedIndex, "accepted");
         }
       } else if (e.key === "r" || e.key === "R") {
-        if (selectedIndex !== null) {
+        if (selectedIndex !== null && !verdictsDisabled) {
           e.preventDefault();
           setVerdict(selectedIndex, "rejected");
         }
       } else if (e.key === "e" || e.key === "E") {
-        if (selectedIndex !== null) {
+        if (selectedIndex !== null && !verdictsDisabled) {
           e.preventDefault();
           beginEdit(selectedIndex);
         }
@@ -284,6 +290,7 @@ export function ProofreadReviewPanel({
     suggestions.length,
     selectedIndex,
     editIndex,
+    verdictsDisabled,
     beginEdit,
     onClose,
     setVerdict,
@@ -471,6 +478,7 @@ export function ProofreadReviewPanel({
                   <button
                     key={category}
                     type="button"
+                    disabled={verdictsDisabled}
                     onClick={() =>
                       setCategoryVerdict(
                         fileId,
@@ -480,7 +488,7 @@ export function ProofreadReviewPanel({
                       )
                     }
                     className={cn(
-                      "flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] transition-colors",
+                      "flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] transition-colors disabled:pointer-events-none disabled:opacity-40",
                       allAccepted
                         ? "border-success/40 bg-success/10 text-success"
                         : "border-border bg-surface-2 text-foreground-muted"
@@ -583,6 +591,10 @@ export function ProofreadReviewPanel({
                       <button
                         type="button"
                         tabIndex={-1}
+                        disabled={verdictsDisabled}
+                        onMouseDown={(e) => {
+                          if (isEditing) e.preventDefault();
+                        }}
                         onClick={() => {
                           if (isEditing) commitEdit();
                           else setVerdict(index, "accepted");
@@ -590,7 +602,7 @@ export function ProofreadReviewPanel({
                         aria-label={t("proofread.accept")}
                         aria-pressed={accepted}
                         className={cn(
-                          "grid h-5 w-5 place-items-center rounded",
+                          "grid h-5 w-5 place-items-center rounded disabled:pointer-events-none disabled:opacity-40",
                           accepted
                             ? "text-success"
                             : "text-foreground-subtle hover:bg-surface-2 hover:text-foreground"
@@ -601,6 +613,10 @@ export function ProofreadReviewPanel({
                       <button
                         type="button"
                         tabIndex={-1}
+                        disabled={verdictsDisabled}
+                        onMouseDown={(e) => {
+                          if (isEditing) e.preventDefault();
+                        }}
                         onClick={() => {
                           if (isEditing) cancelEdit();
                           else setVerdict(index, "rejected");
@@ -608,7 +624,7 @@ export function ProofreadReviewPanel({
                         aria-label={t("proofread.reject")}
                         aria-pressed={rejected}
                         className={cn(
-                          "grid h-5 w-5 place-items-center rounded",
+                          "grid h-5 w-5 place-items-center rounded disabled:pointer-events-none disabled:opacity-40",
                           rejected
                             ? "text-destructive"
                             : "text-foreground-subtle hover:bg-surface-2 hover:text-foreground"
@@ -619,13 +635,17 @@ export function ProofreadReviewPanel({
                       <button
                         type="button"
                         tabIndex={-1}
+                        disabled={verdictsDisabled}
+                        onMouseDown={(e) => {
+                          if (isEditing) e.preventDefault();
+                        }}
                         onClick={() =>
                           isEditing ? cancelEdit() : beginEdit(index)
                         }
                         aria-label={t("proofread.edit")}
                         aria-pressed={isEditing}
                         className={cn(
-                          "grid h-5 w-5 place-items-center rounded",
+                          "grid h-5 w-5 place-items-center rounded disabled:pointer-events-none disabled:opacity-40",
                           edited
                             ? "text-success"
                             : "text-foreground-subtle hover:bg-surface-2 hover:text-foreground"

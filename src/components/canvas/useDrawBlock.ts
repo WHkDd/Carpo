@@ -16,6 +16,8 @@ export interface UseDrawBlockArgs {
   stageRef: React.RefObject<Stage | null>;
   manualDrawMode: boolean;
   onBlockCreated: OnBlockCreated;
+  /** Resets any in-progress drag when the active file or page changes. */
+  resetKey?: string;
 }
 
 export interface UseDrawBlockReturn {
@@ -43,10 +45,18 @@ function stageToImage(stage: Stage, sx: number, sy: number) {
 }
 
 export function useDrawBlock(args: UseDrawBlockArgs): UseDrawBlockReturn {
-  const { stageRef, manualDrawMode, onBlockCreated } = args;
+  const { stageRef, manualDrawMode, onBlockCreated, resetKey } = args;
   const [drawState, setDrawState] = useState<DrawState>({ kind: "idle" });
+  const drawStateRef = useRef<DrawState>(drawState);
+  drawStateRef.current = drawState;
   const onBlockCreatedRef = useRef(onBlockCreated);
   onBlockCreatedRef.current = onBlockCreated;
+
+  // Drop any half-drawn ghost rectangle when draw mode exits or the canvas
+  // switches to another file/page mid-drag.
+  useEffect(() => {
+    setDrawState({ kind: "idle" });
+  }, [manualDrawMode, resetKey]);
 
   const onMouseDown = useCallback(
     (e: KonvaEventObject<MouseEvent>) => {
@@ -66,7 +76,7 @@ export function useDrawBlock(args: UseDrawBlockArgs): UseDrawBlockReturn {
 
   const onMouseMove = useCallback(
     (_e: KonvaEventObject<MouseEvent>) => {
-      if (drawState.kind !== "drawing") return;
+      if (drawStateRef.current.kind !== "drawing") return;
       const stage = stageRef.current;
       if (!stage) return;
       const pos = stage.getPointerPosition();
@@ -78,13 +88,14 @@ export function useDrawBlock(args: UseDrawBlockArgs): UseDrawBlockReturn {
           : prev
       );
     },
-    [drawState.kind, stageRef]
+    [stageRef]
   );
 
   const onMouseUp = useCallback(() => {
-    if (drawState.kind !== "drawing") return;
+    const cur = drawStateRef.current;
+    if (cur.kind !== "drawing") return;
     const stage = stageRef.current;
-    const { startX, startY, curX, curY } = drawState;
+    const { startX, startY, curX, curY } = cur;
     const x = Math.min(startX, curX);
     const y = Math.min(startY, curY);
     const w = Math.abs(curX - startX);
@@ -94,7 +105,21 @@ export function useDrawBlock(args: UseDrawBlockArgs): UseDrawBlockReturn {
       onBlockCreatedRef.current({ x, y, w, h });
     }
     setDrawState({ kind: "idle" });
-  }, [drawState, stageRef]);
+  }, [stageRef]);
+
+  // Finish or reset the drag if the pointer is released outside the Konva
+  // stage or the window loses focus mid-drag.
+  useEffect(() => {
+    if (drawState.kind !== "drawing") return;
+    const onWindowMouseUp = () => onMouseUp();
+    const onBlur = () => setDrawState({ kind: "idle" });
+    window.addEventListener("mouseup", onWindowMouseUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("mouseup", onWindowMouseUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [drawState.kind, onMouseUp]);
 
   // Global Escape handler
   useEffect(() => {

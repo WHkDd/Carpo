@@ -191,21 +191,39 @@ export function useProofreadTrigger() {
         // would silently send the older text.
         const stateNow = useStore.getState();
 
+        const file = stateNow.files.find((entry) => entry.id === fileId);
+        if (!file) {
+          setError(t("batch.removed"));
+          return;
+        }
+        const liveTargets = targets.filter(
+          (target) => targetText(stateNow, fileId, target).trim().length > 0
+        );
+        if (liveTargets.length === 0) {
+          setError(t("proofread.noText"));
+          return;
+        }
+
         // Proofreading always sends the scan alongside the text, so the image
         // cap — not the unit cap — is what a batch runs into first. Refuse
         // before capturing anything: encoding 40 crops and then having the
         // backend reject the upload would waste the wait and the memory.
-        const plans = planProofreadImages(stateNow, fileId, targets);
+        const plans = planProofreadImages(stateNow, fileId, liveTargets);
         if (plans.length > MAX_PROOFREAD_IMAGES) {
           setError(tooManyImagesMessage(plans.length));
           return;
         }
-        const file = stateNow.files.find((entry) => entry.id === fileId);
         // A capture failure is not a proofread failure: `captureProofreadImages`
         // logs and omits, and the affected unit goes out as text only.
-        const images = file
-          ? await captureProofreadImages(plans, { file, cache })
-          : new Map<string, string[]>();
+        const images = await captureProofreadImages(plans, { file, cache });
+
+        // Re-check after capture: the file could have been removed while
+        // bitmaps were rendering/encoding.
+        const stateAfterCapture = useStore.getState();
+        if (!stateAfterCapture.files.some((entry) => entry.id === fileId)) {
+          setError(t("batch.removed"));
+          return;
+        }
 
         // Two views of the same units, and the difference matters.
         //
@@ -217,48 +235,52 @@ export function useProofreadTrigger() {
         // images would be tens of megabytes of base64 — past the ~5MB
         // sessionStorage quota, so the write would fail and take
         // reconciliation down with it, after stalling the UI serializing it.
-        const trackedUnits: ProofreadUnit[] = targets.map((target) => ({
-          key: proofreadKeyFor(target),
-          text: targetText(stateNow, fileId, target),
-        }));
+        const trackedUnits: ProofreadUnit[] = liveTargets
+          .map((target) => ({
+            key: proofreadKeyFor(target),
+            text: targetText(stateAfterCapture, fileId, target),
+          }))
+          .filter((unit) => unit.text.trim().length > 0);
+        if (trackedUnits.length === 0) {
+          setError(t("proofread.noText"));
+          return;
+        }
         // `requestUnits` is what goes on the wire, images and all.
         const requestUnits: ProofreadUnit[] = trackedUnits.map((unit) => ({
           ...unit,
           images: images.get(unit.key) ?? [],
         }));
 
-        try {
-          setError(null);
-          await enableNotificationsAfterUserAction();
-          // Carry the *confirmed* settings snapshot in the request: the
-          // backend validates and runs exactly this view, so the timing of
-          // the settings write-back (E1) cannot change which model runs.
-          // The prompt rides along raw — the backend's resolver supplies
-          // the language default when it is empty.
-          const { job_id } = await startProofread({
-            file_id: fileId,
-            units: requestUnits,
-            provider,
-            model: resolveProofreadModel(settingsNow),
-            prompt: settingsNow.proofread_prompt,
-          });
-          const doc = state.getDocumentState(fileId);
-          startJob({
-            jobId: job_id,
-            kind: "proofread",
-            fileId,
-            newspaperName: doc.newspaperName,
-            newspaperDate: doc.newspaperDate,
-            units: trackedUnits,
-            stage: {
-              kind: "proofread_running",
-              index: 0,
-              count: trackedUnits.length,
-            },
-          });
-        } catch (e) {
-          setError(t("proofread.failed", { message: appErrorMessage(e) }));
-        }
+        setError(null);
+        await enableNotificationsAfterUserAction();
+        // Carry the *confirmed* settings snapshot in the request: the
+        // backend validates and runs exactly this view, so the timing of
+        // the settings write-back (E1) cannot change which model runs.
+        // The prompt rides along raw — the backend's resolver supplies
+        // the language default when it is empty.
+        const { job_id } = await startProofread({
+          file_id: fileId,
+          units: requestUnits,
+          provider,
+          model: resolveProofreadModel(settingsNow),
+          prompt: settingsNow.proofread_prompt,
+        });
+        const doc = useStore.getState().getDocumentState(fileId);
+        startJob({
+          jobId: job_id,
+          kind: "proofread",
+          fileId,
+          newspaperName: doc.newspaperName,
+          newspaperDate: doc.newspaperDate,
+          units: trackedUnits,
+          stage: {
+            kind: "proofread_running",
+            index: 0,
+            count: trackedUnits.length,
+          },
+        });
+      } catch (e) {
+        setError(t("proofread.failed", { message: appErrorMessage(e) }));
       } finally {
         setStarting(false);
         useStore.getState().releaseJobStart(owner);

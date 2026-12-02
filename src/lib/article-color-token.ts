@@ -79,7 +79,7 @@ export function cssHsl(
   fallback = FALLBACK_TRIPLE
 ): string {
   initObserver();
-  const cacheKey = `${name}:${alpha}`;
+  const cacheKey = `${name}:${alpha}:${fallback}`;
   const cached = cache.get(cacheKey);
   if (cached != null) return cached;
 

@@ -2,7 +2,7 @@ import type { StateCreator } from "zustand";
 import type { QueueSlice } from "./queueSlice";
 import type { UiSlice } from "./uiSlice";
 import type { FileViewSlice } from "./fileViewSlice";
-import type { SelectionRef, SelectionSlice } from "./selectionSlice";
+import type { SelectionSlice } from "./selectionSlice";
 import type { SettingsSlice } from "./settingsSlice";
 import type { JobSlice } from "./jobSlice";
 import { assembleDocument } from "@/lib/format-doc";
@@ -91,7 +91,11 @@ export interface PageStateSlice {
     blockId: string,
     patch: Partial<Omit<Block, "id">>
   ) => void;
-  removeBlock: (fileId: string, page: number, blockId: string) => void;
+  updateBlocks: (
+    fileId: string,
+    page: number,
+    updates: Array<{ id: string; patch: Partial<Omit<Block, "id">> }>
+  ) => void;
   removeBlocks: (fileId: string, page: number, blockIds: string[]) => void;
   addArticle: (
     fileId: string,
@@ -111,16 +115,6 @@ export interface PageStateSlice {
     patch: Partial<Omit<Article, "id" | "blockRefs">>
   ) => void;
   clearArticles: (fileId: string) => void;
-  unassignBlocksFromArticles: (
-    fileId: string,
-    page: number,
-    blockIds: string[]
-  ) => void;
-  updatePageState: (
-    fileId: string,
-    page: number,
-    patch: Partial<PageState>
-  ) => void;
   updateDocumentMetadata: (
     fileId: string,
     patch: Partial<Pick<DocumentState, "newspaperName" | "newspaperDate">>
@@ -193,16 +187,31 @@ function renumberArticles(doc: DocumentState): void {
   });
 }
 
-function removeEmptyArticles(doc: DocumentState): void {
-  doc.articles = doc.articles.filter((article) => article.blockRefs.length > 0);
+function removeEmptyArticles(doc: DocumentState): string[] {
+  const removed: string[] = [];
+  doc.articles = doc.articles.filter((article) => {
+    if (article.blockRefs.length === 0) {
+      removed.push(article.id);
+      return false;
+    }
+    return true;
+  });
   renumberArticles(doc);
+  return removed;
 }
 
 type PageSelectionState = PageStateSlice & SelectionSlice;
 type PageJobState = PageStateSlice & JobSlice;
+type PageFullState = QueueSlice &
+  UiSlice &
+  FileViewSlice &
+  PageStateSlice &
+  SelectionSlice &
+  SettingsSlice &
+  JobSlice;
 
-function refMatches(ref: ArticleBlockRef | SelectionRef, target: ArticleBlockRef): boolean {
-  return ref.page === target.page && ref.blockId === target.blockId;
+function refKey(ref: { page: number; blockId: string }): string {
+  return `${ref.page}::${ref.blockId}`;
 }
 
 function pruneSelectionAndEditing(
@@ -211,15 +220,45 @@ function pruneSelectionAndEditing(
   refs: readonly ArticleBlockRef[]
 ): void {
   if (refs.length === 0) return;
+  const removedKeys = new Set(refs.map(refKey));
   const selection = state.selectionOrders[fileId];
   if (selection) {
     state.selectionOrders[fileId] = selection.filter(
-      (selected) => !refs.some((ref) => refMatches(selected, ref))
+      (selected) => !removedKeys.has(refKey(selected))
     );
   }
   const editing = state.editingBlock[fileId];
-  if (editing && refs.some((ref) => refMatches(editing, ref))) {
+  if (editing && removedKeys.has(refKey(editing))) {
     state.editingBlock[fileId] = null;
+  }
+}
+
+function pruneRemovedArticles(
+  state: PageFullState,
+  fileId: string,
+  removedIds: readonly string[]
+): void {
+  if (removedIds.length === 0) return;
+  const idSet = new Set(removedIds);
+  const texts = state.articleOcrTexts[fileId];
+  if (texts) {
+    for (const id of removedIds) delete texts[id];
+    if (Object.keys(texts).length === 0) delete state.articleOcrTexts[fileId];
+  }
+  const regions = state.articleOcrRegions[fileId];
+  if (regions) {
+    for (const id of removedIds) delete regions[id];
+    if (Object.keys(regions).length === 0) delete state.articleOcrRegions[fileId];
+  }
+  const reviews = state.proofreadReviews[fileId];
+  if (reviews) {
+    for (const id of removedIds) delete reviews[`article:${id}`];
+    if (Object.keys(reviews).length === 0) delete state.proofreadReviews[fileId];
+  }
+  if (state.currentFileId === fileId && state.selectedArticleIds.length > 0) {
+    state.selectedArticleIds = state.selectedArticleIds.filter(
+      (id) => !idSet.has(id)
+    );
   }
 }
 
@@ -263,7 +302,7 @@ function syncArticleBlocks(
 }
 
 function unassignBlockRefs(
-  state: PageStateSlice,
+  state: PageFullState,
   fileId: string,
   page: number,
   blockIds: Set<string>
@@ -275,8 +314,12 @@ function unassignBlockRefs(
         (ref) => !(ref.page === page && blockIds.has(ref.blockId))
       );
     });
-    removeEmptyArticles(doc);
+    const removed = removeEmptyArticles(doc);
     syncArticleBlocks(state, fileId, doc);
+    if (removed.length > 0) {
+      pruneRemovedArticles(state, fileId, removed);
+      rebuildDocumentResult(state, fileId, doc);
+    }
   }
 }
 
@@ -339,14 +382,18 @@ export const createPageStateSlice: StateCreator<
       ps.blocks[idx] = { ...ps.blocks[idx]!, ...patch };
     }),
 
-  removeBlock: (fileId, page, blockId) =>
+  updateBlocks: (fileId, page, updates) =>
     set((state) => {
+      if (updates.length === 0) return;
       const key = pageKey(fileId, page);
       const ps = state.pageStates[key];
       if (!ps) return;
-      ps.blocks = ps.blocks.filter((b) => b.id !== blockId);
-      pruneSelectionAndEditing(state, fileId, refsForBlockIds(page, [blockId]));
-      unassignBlockRefs(state, fileId, page, new Set([blockId]));
+      const patchById = new Map(updates.map((u) => [u.id, u.patch]));
+      for (let i = 0; i < ps.blocks.length; i++) {
+        const block = ps.blocks[i]!;
+        const patch = patchById.get(block.id);
+        if (patch) ps.blocks[i] = { ...block, ...patch };
+      }
     }),
 
   removeBlocks: (fileId, page, blockIds) =>
@@ -394,16 +441,23 @@ export const createPageStateSlice: StateCreator<
       const selection = state.selectionOrders[fileId] ?? [];
       if (selection.length === 0) return;
 
+      const pageBlockIds = new Map<number, Set<string>>();
       const selectedRefs = selection.filter((ref) => {
-        const ps = state.pageStates[pageKey(fileId, ref.page)];
-        return ps?.blocks.some((block) => block.id === ref.blockId);
+        let ids = pageBlockIds.get(ref.page);
+        if (!ids) {
+          const ps = state.pageStates[pageKey(fileId, ref.page)];
+          ids = new Set(ps?.blocks.map((b) => b.id) ?? []);
+          pageBlockIds.set(ref.page, ids);
+        }
+        return ids.has(ref.blockId);
       });
       if (selectedRefs.length === 0) return;
 
+      const selectedKeys = new Set(selectedRefs.map(refKey));
       const doc = state.documentStates[fileId] ?? makeDocumentState();
       doc.articles.forEach((article) => {
         article.blockRefs = article.blockRefs.filter(
-          (ref) => !selectedRefs.some((selected) => refMatches(selected, ref))
+          (ref) => !selectedKeys.has(refKey(ref))
         );
       });
 
@@ -434,13 +488,22 @@ export const createPageStateSlice: StateCreator<
         });
       });
 
-      doc.articles = doc.articles.filter(
-        (candidate) => candidate.blockRefs.length > 0 || candidate.id === article!.id
-      );
+      const removedEmpty: string[] = [];
+      doc.articles = doc.articles.filter((candidate) => {
+        if (candidate.blockRefs.length > 0 || candidate.id === article!.id) {
+          return true;
+        }
+        removedEmpty.push(candidate.id);
+        return false;
+      });
       renumberArticles(doc);
       state.selectionOrders[fileId] = [];
       state.documentStates[fileId] = doc;
       syncArticleBlocks(state, fileId, doc);
+      if (removedEmpty.length > 0) {
+        pruneRemovedArticles(state, fileId, removedEmpty);
+        rebuildDocumentResult(state, fileId, doc);
+      }
       marked = cloneArticle(article);
     });
 
@@ -455,22 +518,26 @@ export const createPageStateSlice: StateCreator<
       if (!article) return;
 
       const refsToDelete = article.blockRefs.map((ref) => ({ ...ref }));
-      refsToDelete.forEach((ref) => {
-        const ps = state.pageStates[pageKey(fileId, ref.page)];
-        if (ps) {
-          ps.blocks = ps.blocks.filter((candidate) => candidate.id !== ref.blockId);
+      const byPage = new Map<number, Set<string>>();
+      for (const ref of refsToDelete) {
+        let ids = byPage.get(ref.page);
+        if (!ids) {
+          ids = new Set();
+          byPage.set(ref.page, ids);
         }
-      });
+        ids.add(ref.blockId);
+      }
+      for (const [pageNum, ids] of byPage) {
+        const ps = state.pageStates[pageKey(fileId, pageNum)];
+        if (ps) {
+          ps.blocks = ps.blocks.filter((candidate) => !ids.has(candidate.id));
+        }
+      }
       pruneSelectionAndEditing(state, fileId, refsToDelete);
       doc.articles = doc.articles.filter((candidate) => candidate.id !== articleId);
       renumberArticles(doc);
       syncArticleBlocks(state, fileId, doc);
-      if (state.articleOcrTexts[fileId]) {
-        delete state.articleOcrTexts[fileId]![articleId];
-        if (Object.keys(state.articleOcrTexts[fileId]!).length === 0) {
-          delete state.articleOcrTexts[fileId];
-        }
-      }
+      pruneRemovedArticles(state, fileId, [articleId]);
       rebuildDocumentResult(state, fileId, doc);
     }),
 
@@ -481,43 +548,51 @@ export const createPageStateSlice: StateCreator<
       const idx = doc.articles.findIndex((article) => article.id === articleId);
       if (idx === -1) return;
       doc.articles[idx] = { ...doc.articles[idx]!, ...patch };
+      if (state.articleOcrTexts[fileId]) {
+        rebuildDocumentResult(state, fileId, doc);
+      }
     }),
 
   clearArticles: (fileId) =>
     set((state) => {
       const doc = state.documentStates[fileId] ?? makeDocumentState();
+      const removedIds = doc.articles.map((article) => article.id);
       const refsToDelete = doc.articles.flatMap((article) =>
         article.blockRefs.map((ref) => ({ ...ref }))
       );
-      doc.articles.forEach((article) => {
-        article.blockRefs.forEach((ref) => {
-          const ps = state.pageStates[pageKey(fileId, ref.page)];
-          if (ps) {
-            ps.blocks = ps.blocks.filter(
-              (candidate) => candidate.id !== ref.blockId
-            );
-          }
-        });
-      });
+      const byPage = new Map<number, Set<string>>();
+      for (const ref of refsToDelete) {
+        let ids = byPage.get(ref.page);
+        if (!ids) {
+          ids = new Set();
+          byPage.set(ref.page, ids);
+        }
+        ids.add(ref.blockId);
+      }
+      for (const [pageNum, ids] of byPage) {
+        const ps = state.pageStates[pageKey(fileId, pageNum)];
+        if (ps) {
+          ps.blocks = ps.blocks.filter((candidate) => !ids.has(candidate.id));
+        }
+      }
       pruneSelectionAndEditing(state, fileId, refsToDelete);
       doc.articles = [];
       state.documentStates[fileId] = doc;
       syncArticleBlocks(state, fileId, doc);
+      pruneRemovedArticles(state, fileId, removedIds);
       delete state.articleOcrTexts[fileId];
       delete state.articleOcrRegions[fileId];
       delete state.documentResults[fileId];
-    }),
-
-  unassignBlocksFromArticles: (fileId, page, blockIds) =>
-    set((state) => {
-      unassignBlockRefs(state, fileId, page, new Set(blockIds));
-    }),
-
-  updatePageState: (fileId, page, patch) =>
-    set((state) => {
-      const key = pageKey(fileId, page);
-      const prev = state.pageStates[key] ?? makePageState();
-      state.pageStates[key] = { ...prev, ...patch };
+      const reviews = state.proofreadReviews[fileId];
+      if (reviews) {
+        for (const key of Object.keys(reviews)) {
+          if (key.startsWith("article:")) delete reviews[key];
+        }
+        if (Object.keys(reviews).length === 0) delete state.proofreadReviews[fileId];
+      }
+      if (state.currentFileId === fileId) {
+        state.selectedArticleIds = [];
+      }
     }),
 
   updateDocumentMetadata: (fileId, patch) =>

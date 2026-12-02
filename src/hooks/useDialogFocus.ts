@@ -66,7 +66,7 @@ export function useDialogFocus(
       if (e.shiftKey && (active === first || !root.contains(active))) {
         e.preventDefault();
         last.focus();
-      } else if (!e.shiftKey && active === last) {
+      } else if (!e.shiftKey && (active === last || !root.contains(active))) {
         e.preventDefault();
         first.focus();
       }
@@ -75,9 +75,13 @@ export function useDialogFocus(
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
-      // Only restore if focus is still somewhere we put it; if the user has
-      // already clicked elsewhere, yanking it back would be the rude option.
-      if (previouslyFocused && previouslyFocused.isConnected) {
+      // Only restore if focus is still somewhere inside the dialog (or dropped
+      // to body on unmount); if the user already moved focus elsewhere, leave
+      // it where they put it.
+      const activeNow = document.activeElement;
+      const shouldRestore =
+        !activeNow || activeNow === document.body || root.contains(activeNow);
+      if (shouldRestore && previouslyFocused && previouslyFocused.isConnected) {
         previouslyFocused.focus({ preventScroll: true });
       }
     };

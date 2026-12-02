@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs, mem,
     path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use printpdf::{
@@ -243,34 +244,44 @@ fn page_anchor_label(page: &LayoutPage) -> String {
     carpo_core::trf!("源文件第 {} 页", "Source page {}", page.index)
 }
 
-/// Strip leading Markdown heading/quote markers (`#`, `>`) and a single layer of
-/// surrounding bold/italic/code emphasis (`***`, `**`, `*`, `` ` ``) so headings
-/// can be re-styled from the label and body text never shows a stray `####`.
+/// Strip leading Markdown heading/quote markers (`# `, `> `) and a single
+/// balanced layer of surrounding bold/italic/code emphasis (`***`, `**`, `*`,
+/// `` ` ``) so headings can be re-styled from the label without corrupting
+/// non-Markdown tokens (`#123`, `>50%`, or `**Foo** and **Bar**`).
 fn clean_block_text(text: &str) -> String {
     let mut out_lines = Vec::new();
     for raw in text.replace("\r\n", "\n").split('\n') {
-        let mut line = raw.trim_end();
-        // Leading heading / quote markers.
-        line = line.trim_start();
-        let mut chars = line.char_indices().peekable();
-        let mut strip_to = 0usize;
-        while let Some(&(idx, c)) = chars.peek() {
-            if c == '#' || c == '>' {
-                strip_to = idx + c.len_utf8();
-                chars.next();
-            } else if c == ' ' && strip_to > 0 {
-                strip_to = idx + 1;
-                chars.next();
-            } else {
-                break;
+        let mut line = raw.trim_end().trim_start();
+        // Leading ATX heading markers (`#`..`######` followed by whitespace)
+        // or blockquote markers (`>` followed by whitespace or end-of-line).
+        loop {
+            let trimmed_hashes = line.trim_start_matches('#');
+            let hash_count = line.len() - trimmed_hashes.len();
+            if hash_count > 0 && hash_count <= 6 {
+                if let Some(rest) = trimmed_hashes.strip_prefix([' ', '\t']) {
+                    line = rest.trim_start();
+                    continue;
+                }
             }
+            if let Some(after_gt) = line.strip_prefix('>') {
+                if after_gt.is_empty() || after_gt.starts_with([' ', '\t']) {
+                    line = after_gt.trim_start();
+                    continue;
+                }
+            }
+            break;
         }
-        let mut s = line[strip_to..].to_string();
-        // Symmetric emphasis wrappers.
+        let mut s = line.to_string();
+        // Symmetric emphasis wrappers (only when the inner text does not
+        // contain another occurrence of the same marker, avoiding mangling
+        // `**Foo** and **Bar**` into `Foo** and **Bar`).
         for marker in ["***", "**", "*", "`"] {
-            if s.len() >= marker.len() * 2 && s.starts_with(marker) && s.ends_with(marker) {
-                s = s[marker.len()..s.len() - marker.len()].to_string();
-                break;
+            if s.len() > marker.len() * 2 && s.starts_with(marker) && s.ends_with(marker) {
+                let inner = &s[marker.len()..s.len() - marker.len()];
+                if !inner.contains(marker) {
+                    s = inner.to_string();
+                    break;
+                }
             }
         }
         out_lines.push(s);
@@ -278,20 +289,83 @@ fn clean_block_text(text: &str) -> String {
     out_lines.join("\n").trim().to_string()
 }
 
-/// Remove HTML tags (and collapse whitespace) — used to salvage any caption
-/// text from an image block's `<div><img .../></div>` wrapper.
+/// Remove HTML tags while preserving line structure (so vertical short-line
+/// title repair still sees line breaks) and decoding basic HTML entities.
+/// Bare `<` characters that do not start a closed HTML tag (e.g. `$a < b$`)
+/// are kept verbatim rather than truncating the rest of the text.
 fn strip_html(text: &str) -> String {
-    let mut out = String::new();
-    let mut depth = 0u32;
-    for c in text.chars() {
-        match c {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(c),
-            _ => {}
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after_lt = &rest[lt + 1..];
+        let starts_tag = after_lt
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
+        if starts_tag {
+            if let Some(gt) = after_lt.find('>') {
+                let raw_tag = after_lt[..gt].trim();
+                let tag_name = raw_tag
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_closing = raw_tag.starts_with('/');
+                let closing_name = raw_tag
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if tag_name == "br"
+                    || (is_closing && matches!(closing_name.as_str(), "p" | "div" | "li" | "tr"))
+                {
+                    out.push('\n');
+                }
+                rest = &after_lt[gt + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_lt;
+    }
+    out.push_str(rest);
+    let decoded = decode_basic_html_entities(&out);
+    decoded
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn sanitize_pdf_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\t' {
+            out.push_str("    ");
+        } else if !ch.is_control() {
+            out.push(ch);
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
+}
+
+fn clean_text_for_role(role: BlockRole, text: &str) -> String {
+    let stripped = if should_strip_html_for_role(role) {
+        strip_html(text)
+    } else {
+        text.to_string()
+    };
+    let cleaned = clean_block_text(&stripped);
+    if should_repair_short_lines(role) {
+        repair_short_vertical_lines(&cleaned)
+    } else {
+        cleaned
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -329,17 +403,12 @@ fn build_reading_items(
                 inferred_furniture_count += 1;
                 continue;
             }
-            let mut cleaned = clean_block_text(&block.text);
-            if is_known_scanner_artifact(&cleaned) {
+            let raw_cleaned = clean_block_text(&block.text);
+            if is_known_scanner_artifact(&raw_cleaned) {
                 scanner_artifact_count += 1;
                 continue;
             }
-            if should_strip_html_for_role(role) {
-                cleaned = clean_block_text(&strip_html(&cleaned));
-            }
-            if should_repair_short_lines(role) {
-                cleaned = repair_short_vertical_lines(&cleaned);
-            }
+            let cleaned = clean_text_for_role(role, &block.text);
             let text = match role {
                 BlockRole::Image => {
                     image_notice = true;
@@ -605,9 +674,53 @@ fn repair_short_vertical_lines(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn export_layout_pdf_to_path(req: LayoutPdfExportRequest) -> AppResult<LayoutPdfExportResult> {
+    let (pdf_bytes, target_path, page_count, warnings) = render_layout_pdf_inner(&req, true)?;
+    fs::write(&target_path, pdf_bytes)
+        .map_err(|e| AppError::Internal(format!("write {}: {e}", target_path.display())))?;
+    let warning_count = warnings.len() as u32;
+    Ok(LayoutPdfExportResult {
+        target_path: target_path.display().to_string(),
+        page_count,
+        warning_count,
+        warnings: warnings.into_iter().take(MAX_RETURNED_WARNINGS).collect(),
+    })
+}
+
+/// Renders the adaptive layout PDF directly into bytes without writing a
+/// scratch file to disk. Used by `agent_bridge` to write atomically once.
+pub fn render_layout_pdf_bytes(
+    req: &LayoutPdfExportRequest,
+) -> AppResult<(Vec<u8>, u32, Vec<String>)> {
+    let (pdf_bytes, _, page_count, warnings) = render_layout_pdf_inner(req, false)?;
+    Ok((
+        pdf_bytes,
+        page_count,
+        warnings.into_iter().take(MAX_RETURNED_WARNINGS).collect(),
+    ))
+}
+
+fn validate_target_path_only(target_path: &str) -> AppResult<PathBuf> {
+    if target_path.trim().is_empty() {
+        return Err(AppError::Config(
+            carpo_core::tr!("缺少导出路径", "No export path given").into(),
+        ));
+    }
+    let path = PathBuf::from(target_path);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            return Err(AppError::FileNotFound(parent.display().to_string()));
+        }
+    }
+    Ok(path)
+}
+
+fn render_layout_pdf_inner(
+    req: &LayoutPdfExportRequest,
+    require_target_path: bool,
+) -> AppResult<(Vec<u8>, PathBuf, u32, Vec<String>)> {
     let options = &req.options;
     let fallback;
-    let parts = if options.parts.is_empty() {
+    let parts: &[PdfExportPart] = if options.parts.is_empty() {
         fallback = vec![PdfExportPart {
             name: String::new(),
             document: req.document.clone(),
@@ -618,44 +731,58 @@ pub fn export_layout_pdf_to_path(req: LayoutPdfExportRequest) -> AppResult<Layou
     } else {
         &options.parts
     };
-    let all_pages = LayoutDocument {
-        source: "paddle".into(),
-        pages: parts
-            .iter()
-            .flat_map(|p| p.document.pages.clone())
-            .collect(),
-    };
-    // Article-only PDFs have no page layout to validate.
-    let target_path = if all_pages.pages.is_empty() && parts.iter().any(|p| !p.articles.is_empty())
-    {
-        if req.target_path.trim().is_empty() {
-            return Err(AppError::Config("缺少导出路径 / No export path".into()));
-        }
-        PathBuf::from(&req.target_path)
+    let has_pages = parts.iter().any(|p| !p.document.pages.is_empty());
+    let has_articles = parts.iter().any(|p| !p.articles.is_empty());
+    if !has_pages && !has_articles {
+        return Err(AppError::Config(
+            carpo_core::tr!(
+                "没有可导出的版式页面",
+                "There are no layout pages to export"
+            )
+            .into(),
+        ));
+    }
+    let target_path = if require_target_path {
+        validate_target_path_only(&req.target_path)?
     } else {
-        validate_target(&req.target_path, &all_pages)?
+        PathBuf::new()
     };
+
     let mut warnings = Vec::new();
     let mut chars = BTreeSet::new();
-    // Include original block text as well as flattened table text: cell layout
-    // and source labels must use exactly the same Unicode mapping as the body.
-    chars.extend("第页续未命名文件图片原图缺失正文0123456789 ·：〔〕（）".chars());
+    // Seed static chrome strings and ASCII/punctuation symbols (including `|`
+    // for wide-table fallback rows) so every rendered glyph is in the font's
+    // Unicode map.
+    chars.extend(
+        "第页续未命名文件图片原图缺失正文0123456789 ·：〔〕（）［］|-—…Page Source image missing"
+            .chars(),
+    );
     for part in parts {
         chars.extend(part.name.chars());
         for page in &part.document.pages {
             for block in &page.blocks {
-                chars.extend(clean_block_text(&strip_html(&block.text)).chars());
+                let role = classify(&block.label);
+                chars.extend(clean_text_for_role(role, &block.text).chars());
+                if role == BlockRole::Table || looks_like_html_table(&block.text) {
+                    for row in table_rows(&block.text) {
+                        for cell in row {
+                            chars.extend(cell.chars());
+                        }
+                    }
+                }
             }
         }
         for article in &part.articles {
             chars.extend(article.title.chars());
             chars.extend(clean_block_text(&strip_html(&article.body)).chars());
+            if looks_like_html_table(&article.body) || article.body.contains('|') {
+                for row in table_rows(&article.body) {
+                    for cell in row {
+                        chars.extend(cell.chars());
+                    }
+                }
+            }
         }
-        chars.extend(collect_item_chars(&build_reading_items(
-            &part.document,
-            options,
-            &mut Vec::new(),
-        )));
     }
     chars.retain(|ch| !ch.is_control());
     let loaded_font = load_cjk_font(&chars)?;
@@ -687,65 +814,76 @@ pub fn export_layout_pdf_to_path(req: LayoutPdfExportRequest) -> AppResult<Layou
     for warning in pdf_warnings {
         warnings.push(format!("{warning:?}"));
     }
-    fs::write(&target_path, pdf_bytes)
-        .map_err(|e| AppError::Internal(format!("write {}: {e}", target_path.display())))?;
-
-    let warning_count = warnings.len() as u32;
-    Ok(LayoutPdfExportResult {
-        target_path: target_path.display().to_string(),
-        page_count,
-        warning_count,
-        warnings: warnings.into_iter().take(MAX_RETURNED_WARNINGS).collect(),
-    })
+    Ok((pdf_bytes, target_path, page_count, warnings))
 }
 
 // A source page uses one physical-page-sized canvas; 8pt is the readable floor.
 const MIN_LAYOUT_FONT: f32 = 8.0;
 
+fn char_width(font: &ParsedFont, ch: char, size: f32) -> f32 {
+    font.lookup_glyph_index(ch as u32)
+        .and_then(|id| font.get_glyph_width(id))
+        .map(|width| width as f32 / font.units_per_em.max(1) as f32)
+        .unwrap_or_else(|| estimated_char_width(ch))
+        * size
+}
+
 fn measured_width(font: &ParsedFont, text: &str, size: f32) -> f32 {
-    text.chars()
-        .map(|ch| {
-            font.lookup_glyph_index(ch as u32)
-                .and_then(|id| font.get_glyph_width(id))
-                .map(|width| width as f32 / font.units_per_em.max(1) as f32)
-                .unwrap_or_else(|| estimated_char_width(ch))
-                * size
-        })
-        .sum()
+    text.chars().map(|ch| char_width(font, ch, size)).sum()
 }
 
 fn wrap_measured(font: &ParsedFont, text: &str, width: f32, size: f32) -> Vec<String> {
+    wrap_measured_indented(font, text, width, width, size)
+}
+
+fn wrap_measured_indented(
+    font: &ParsedFont,
+    text: &str,
+    first_line_width: f32,
+    continuation_width: f32,
+    size: f32,
+) -> Vec<String> {
+    const CLOSING_PUNCT: &str = "，。；：！？、）》」』】”’〕〉,.!?;:)]}%…—";
     let mut lines = Vec::new();
     for source in text.lines() {
-        if source.trim().is_empty() {
+        let sanitized = sanitize_pdf_line(source);
+        if sanitized.trim().is_empty() {
             lines.push(String::new());
             continue;
         }
         let mut line = String::new();
         let mut used = 0.0;
-        for ch in source.chars() {
-            let advance = measured_width(font, &ch.to_string(), size);
-            if !line.is_empty() && used + advance > width {
-                let word_break = if ch.is_ascii_alphanumeric() {
+        let mut limit = first_line_width;
+        for ch in sanitized.chars() {
+            let advance = char_width(font, ch, size);
+            if !line.is_empty() && used + advance > limit {
+                let word_break = if ch.is_alphanumeric() || matches!(ch, '-' | '\'') {
                     line.rfind(' ').filter(|at| *at > 0)
                 } else {
                     None
                 };
-                // Avoid a closing punctuation mark at the beginning of a line.
                 if let Some(at) = word_break {
                     let tail = line.split_off(at + 1);
                     line.pop();
                     lines.push(mem::take(&mut line));
+                    limit = continuation_width;
                     line = tail;
                     used = measured_width(font, &line, size);
-                } else if "，。；：！？、）》」』】,.!?;:".contains(ch) {
+                } else if ch == ' ' {
+                    lines.push(mem::take(&mut line));
+                    limit = continuation_width;
+                    used = 0.0;
+                    continue;
+                } else if CLOSING_PUNCT.contains(ch) && line.chars().count() > 1 {
                     if let Some(last) = line.pop() {
                         lines.push(mem::take(&mut line));
+                        limit = continuation_width;
                         line.push(last);
-                        used = measured_width(font, &line, size);
+                        used = char_width(font, last, size);
                     }
                 } else {
                     lines.push(mem::take(&mut line));
+                    limit = continuation_width;
                     used = 0.0;
                 }
             }
@@ -762,19 +900,47 @@ fn wrap_measured(font: &ParsedFont, text: &str, width: f32, size: f32) -> Vec<St
     lines
 }
 
+fn split_markdown_table_row(line: &str) -> Vec<String> {
+    let mut trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix('|') {
+        trimmed = rest;
+    }
+    if trimmed.ends_with('|') && !trimmed.ends_with("\\|") {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            cell.push('|');
+        } else if ch == '|' {
+            cells.push(cell.trim().to_string());
+            cell.clear();
+        } else {
+            cell.push(ch);
+        }
+    }
+    cells.push(cell.trim().to_string());
+    cells
+}
+
+fn is_markdown_separator_row(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'))
+        && cells.iter().any(|c| c.len() >= 2)
+}
+
 fn table_rows(text: &str) -> Vec<Vec<String>> {
     if !looks_like_html_table(text) {
         return text
             .lines()
             .filter(|line| line.contains('|'))
-            .filter(|line| !line.chars().all(|c| "|-: \t".contains(c)))
-            .map(|line| {
-                line.trim()
-                    .trim_matches('|')
-                    .split('|')
-                    .map(|cell| cell.trim().to_string())
-                    .collect()
-            })
+            .map(split_markdown_table_row)
+            .filter(|cells| !is_markdown_separator_row(cells))
             .collect();
     }
     // Parse cells without discarding empty columns. Spans reserve grid positions,
@@ -783,10 +949,35 @@ fn table_rows(text: &str) -> Vec<Vec<String>> {
     let mut row = Vec::new();
     let mut cell = String::new();
     let mut in_cell = false;
-    let mut colspan = 1;
-    let mut rowspan = 1;
+    let mut colspan = 1usize;
+    let mut rowspan = 1usize;
     let mut occupied: Vec<usize> = Vec::new();
-    let mut col = 0;
+    let mut col = 0usize;
+
+    let flush_cell = |rows_len: usize,
+                      row: &mut Vec<String>,
+                      cell: &mut String,
+                      in_cell: &mut bool,
+                      col: &mut usize,
+                      colspan: usize,
+                      rowspan: usize,
+                      occupied: &mut Vec<usize>| {
+        if !*in_cell {
+            return;
+        }
+        row.push(decode_basic_html_entities(cell.trim()));
+        for _ in 1..colspan {
+            row.push(String::new());
+        }
+        occupied.resize(occupied.len().max(*col + colspan), 0);
+        for slot in &mut occupied[*col..*col + colspan] {
+            *slot = (*slot).max(rows_len + rowspan);
+        }
+        *col += colspan;
+        cell.clear();
+        *in_cell = false;
+    };
+
     let mut rest = text;
     while let Some(start) = rest.find('<') {
         if in_cell {
@@ -796,40 +987,115 @@ fn table_rows(text: &str) -> Vec<Vec<String>> {
         let Some(end) = rest.find('>') else {
             break;
         };
-        let raw = &rest[..end];
-        let tag = raw.trim().to_ascii_lowercase();
+        let raw = rest[..end].trim();
+        let is_self_closing = raw.ends_with('/');
+        let tag = raw.to_ascii_lowercase();
+        let tag_name = tag
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        let is_closing = tag.starts_with('/');
+        let close_name = if is_closing {
+            tag.trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+        } else {
+            ""
+        };
         rest = &rest[end + 1..];
-        if tag.starts_with("td") || tag.starts_with("th") && !tag.starts_with("thead") {
+        if !is_closing && (tag_name == "td" || tag_name == "th") {
+            flush_cell(
+                rows.len(),
+                &mut row,
+                &mut cell,
+                &mut in_cell,
+                &mut col,
+                colspan,
+                rowspan,
+                &mut occupied,
+            );
             while occupied.get(col).copied().unwrap_or(0) > rows.len() {
                 row.push(String::new());
                 col += 1;
             }
-            in_cell = true;
-            cell.clear();
             colspan = html_span(&tag, "colspan");
             rowspan = html_span(&tag, "rowspan");
-        } else if tag == "/td" || tag == "/th" {
-            if in_cell {
-                row.push(decode_basic_html_entities(cell.trim()));
-                for _ in 1..colspan {
-                    row.push(String::new());
-                }
-                occupied.resize(occupied.len().max(col + colspan), 0);
-                for slot in &mut occupied[col..col + colspan] {
-                    *slot = rows.len() + rowspan;
-                }
-                col += colspan;
-                in_cell = false;
+            cell.clear();
+            in_cell = true;
+            if is_self_closing {
+                flush_cell(
+                    rows.len(),
+                    &mut row,
+                    &mut cell,
+                    &mut in_cell,
+                    &mut col,
+                    colspan,
+                    rowspan,
+                    &mut occupied,
+                );
             }
-        } else if tag == "/tr" {
+        } else if is_closing && (close_name == "td" || close_name == "th") {
+            flush_cell(
+                rows.len(),
+                &mut row,
+                &mut cell,
+                &mut in_cell,
+                &mut col,
+                colspan,
+                rowspan,
+                &mut occupied,
+            );
+        } else if !is_closing && tag_name == "tr" {
+            flush_cell(
+                rows.len(),
+                &mut row,
+                &mut cell,
+                &mut in_cell,
+                &mut col,
+                colspan,
+                rowspan,
+                &mut occupied,
+            );
             if !row.is_empty() {
                 rows.push(mem::take(&mut row));
             }
             col = 0;
-        } else if in_cell && (tag == "br" || tag == "br/" || tag == "/p") {
+        } else if is_closing && close_name == "tr" {
+            flush_cell(
+                rows.len(),
+                &mut row,
+                &mut cell,
+                &mut in_cell,
+                &mut col,
+                colspan,
+                rowspan,
+                &mut occupied,
+            );
+            while occupied.get(col).copied().unwrap_or(0) > rows.len() {
+                row.push(String::new());
+                col += 1;
+            }
+            if !row.is_empty() {
+                rows.push(mem::take(&mut row));
+            }
+            col = 0;
+        } else if in_cell
+            && ((!is_closing && tag_name == "br") || (is_closing && close_name == "p"))
+        {
             cell.push('\n');
         }
     }
+    flush_cell(
+        rows.len(),
+        &mut row,
+        &mut cell,
+        &mut in_cell,
+        &mut col,
+        colspan,
+        rowspan,
+        &mut occupied,
+    );
     if !row.is_empty() {
         rows.push(row);
     }
@@ -837,18 +1103,26 @@ fn table_rows(text: &str) -> Vec<Vec<String>> {
 }
 
 fn html_span(tag: &str, attribute: &str) -> usize {
-    tag.find(attribute)
-        .and_then(|at| {
-            let value = tag[at + attribute.len()..]
+    let mut search_from = 0;
+    while let Some(rel) = tag[search_from..].find(attribute) {
+        let at = search_from + rel;
+        let boundary_ok = at == 0 || tag.as_bytes()[at - 1].is_ascii_whitespace();
+        let after = &tag[at + attribute.len()..];
+        if boundary_ok {
+            if let Some(value) = after
                 .trim_start()
-                .strip_prefix('=')?
-                .trim_start()
-                .trim_start_matches(['\'', '"']);
-            let number: String = value.chars().take_while(char::is_ascii_digit).collect();
-            number.parse::<usize>().ok()
-        })
-        .unwrap_or(1)
-        .clamp(1, 100)
+                .strip_prefix('=')
+                .map(|s| s.trim_start().trim_start_matches(['\'', '"']))
+            {
+                let number: String = value.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(parsed) = number.parse::<usize>() {
+                    return parsed.clamp(1, 100);
+                }
+            }
+        }
+        search_from = at + attribute.len();
+    }
+    1
 }
 
 fn table_height(font: &ParsedFont, rows: &[Vec<String>], width: f32, size: f32) -> f32 {
@@ -941,11 +1215,11 @@ fn decode_source(source: &ExportImage) -> AppResult<image::RgbImage> {
     Ok(decoded)
 }
 
-fn add_image(doc: &mut PdfDocument, image: image::RgbImage) -> AppResult<(XObjectId, u32, u32)> {
+fn add_image(doc: &mut PdfDocument, image: &image::RgbImage) -> AppResult<(XObjectId, u32, u32)> {
     let (width, height) = image.dimensions();
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
-        .encode_image(&image)
+        .encode_image(image)
         .map_err(|error| AppError::Internal(format!("encode PDF image: {error}")))?;
     // JPEG streams embed directly, avoiding both lossless RGB bloat and the
     // optional image conversion feature in printpdf.
@@ -1015,29 +1289,47 @@ fn block_rect(page: &LayoutPage, block: &LayoutBlock, size: (f32, f32)) -> Optio
 }
 
 fn block_text(block: &LayoutBlock) -> String {
-    let role = classify(&block.label);
-    let text = if matches!(
-        role,
-        BlockRole::DocTitle | BlockRole::Heading | BlockRole::FigureCaption | BlockRole::Image
-    ) {
-        strip_html(&block.text)
+    clean_text_for_role(classify(&block.label), &block.text)
+}
+
+fn format_page_label(part_name: &str, page_index: u32) -> String {
+    let name = part_name.trim();
+    if name.is_empty() {
+        carpo_core::trf!("第 {} 页", "Page {}", page_index)
     } else {
-        block.text.clone()
-    };
-    let text = clean_block_text(&text);
-    if matches!(
-        role,
-        BlockRole::DocTitle | BlockRole::Heading | BlockRole::FigureCaption
-    ) {
-        repair_short_vertical_lines(&text)
+        carpo_core::trf!("{} · 第 {} 页", "{} · Page {}", name, page_index)
+    }
+}
+
+fn format_article_heading(part_name: &str, title: &str) -> String {
+    let name = part_name.trim();
+    if name.is_empty() {
+        title.to_string()
     } else {
-        text
+        format!("{name} · {title}")
+    }
+}
+
+fn safe_font_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.5, 2.0)
+    } else {
+        1.0
+    }
+}
+
+fn safe_margin_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.4, 2.5)
+    } else {
+        1.0
     }
 }
 
 fn layout_font(
     font: &ParsedFont,
     block: &LayoutBlock,
+    rows: &[Vec<String>],
     rect: &Rect,
     font_scale: f32,
 ) -> Option<f32> {
@@ -1045,20 +1337,26 @@ fn layout_font(
     if role == BlockRole::Image {
         return Some(MIN_LAYOUT_FONT);
     }
-    let rows = if role == BlockRole::Table {
-        table_rows(&block.text)
+    let text = if rows.is_empty() {
+        if role == BlockRole::Table {
+            clean_block_text(&strip_html(&block.text))
+        } else {
+            block_text(block)
+        }
     } else {
-        Vec::new()
+        String::new()
     };
-    let text = block_text(block);
+    if rows.is_empty() && text.trim().is_empty() {
+        return Some(MIN_LAYOUT_FONT);
+    }
     let height = |size| {
         if rows.is_empty() {
             wrap_measured(font, &text, rect.width.0, size).len() as f32 * size * 1.35
         } else {
-            table_height(font, &rows, rect.width.0, size)
+            table_height(font, rows, rect.width.0, size)
         }
     };
-    let minimum = MIN_LAYOUT_FONT * font_scale.clamp(0.5, 2.0);
+    let minimum = MIN_LAYOUT_FONT * font_scale;
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     if rect.width.0 < minimum
         || height(minimum) > rect.height.0
@@ -1084,6 +1382,14 @@ fn image_crop(
     page: &LayoutPage,
     block: &LayoutBlock,
 ) -> Option<image::RgbImage> {
+    if !page.width.is_finite()
+        || !page.height.is_finite()
+        || page.width <= 0.0
+        || page.height <= 0.0
+        || block.bbox.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
     let (x, y, right, bottom, _, _) = bbox_parts(block.bbox);
     let (sx, sy) = if page.dimensions_approximate {
         let scale = ((image.width().max(image.height()) as f64) / page.width.max(page.height))
@@ -1095,6 +1401,9 @@ fn image_crop(
             image.height() as f64 / page.height,
         )
     };
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+        return None;
+    }
     let left = (x * sx).floor().clamp(0.0, image.width() as f64) as u32;
     let top = (y * sy).floor().clamp(0.0, image.height() as f64) as u32;
     let right = (right * sx).ceil().clamp(0.0, image.width() as f64) as u32;
@@ -1114,6 +1423,10 @@ fn render_pdf_part(
     pages: &mut Vec<PdfPage>,
     warnings: &mut Vec<String>,
 ) -> AppResult<()> {
+    let font_scale = safe_font_scale(options.font_scale);
+    let margin_scale = safe_margin_scale(options.margin_scale);
+    let missing_img_label = carpo_core::tr!("图片原图缺失", "Source image missing");
+
     for article in &part.articles {
         let compared = options.with_source;
         if compared && article.images.is_empty() {
@@ -1121,28 +1434,33 @@ fn render_pdf_part(
                 "报道原图缺失，无法生成对照 / Missing article source".into(),
             ));
         }
-        let mut flow = Flow::new(font_id, font, options.margin_scale);
+        let mut flow = Flow::new(font_id, font, margin_scale);
+        let compare_margin = 28.0;
+        let compare_col_w = A4_H_PT / 2.0 - compare_margin * 1.5;
+        let compare_text_x = A4_H_PT / 2.0 + compare_margin * 0.5;
+        let compare_top = A4_W_PT - compare_margin;
+        let compare_max_h = A4_W_PT - compare_margin * 2.0;
         if compared {
-            flow.configure(841.89, 595.28, 440.945, 372.945, 28.0);
+            flow.configure(A4_W_PT, compare_text_x, compare_col_w, compare_margin);
         }
-        flow.emit_block(
-            BlockRole::Heading,
-            &format!("{} · {}", part.name, article.title),
-            1.0,
-        );
-        flow.emit_rich_text(&article.body, 1.0);
+        let article_heading = format_article_heading(&part.name, &article.title);
+        flow.emit_block(BlockRole::Heading, &article_heading, font_scale);
+        flow.emit_rich_text(&article.body, font_scale);
         let mut ops = flow.finish();
         if compared {
             let mut index = 0;
-            let mut top = 567.28;
+            let mut top = compare_top;
             for source in &article.images {
-                let (id, w, h) = add_image(doc, decode_source(source)?)?;
-                let width = 372.945;
-                let scale = (width / w as f32).min(539.28 / h as f32);
+                let decoded = decode_source(source)?;
+                let (id, w, h) = add_image(doc, &decoded)?;
+                let scale = (compare_col_w / w as f32).min(compare_max_h / h as f32);
                 let height = h as f32 * scale;
-                if top - height < 28.0 {
+                // Only advance to the next page when the current page already
+                // has at least one image; guards against 1-ULP float rounding
+                // on a full-height image leaving page 0 blank.
+                if top < compare_top - 0.5 && top - height < compare_margin {
                     index += 1;
-                    top = 567.28;
+                    top = compare_top;
                 }
                 while ops.len() <= index {
                     ops.push(Vec::new());
@@ -1151,34 +1469,56 @@ fn render_pdf_part(
                     &mut ops[index],
                     &id,
                     (w, h),
-                    &Rect::from_xywh(Pt(28.0), Pt(top - height), Pt(width), Pt(height)),
+                    &Rect::from_xywh(
+                        Pt(compare_margin),
+                        Pt((top - height).max(compare_margin)),
+                        Pt(compare_col_w),
+                        Pt(height.min(compare_max_h)),
+                    ),
                 );
                 top -= height + 16.0;
             }
         }
         for (index, mut operations) in ops.into_iter().enumerate() {
-            let footer = format!("{} · {} · {}", part.name, article.title, index + 1);
-            let footer = wrap_measured(font, &footer, if compared { 372.945 } else { 480.0 }, 7.0)
+            if options.include_page_number {
+                let footer = format!("{} · {}", article_heading, index + 1);
+                let footer = wrap_measured(
+                    font,
+                    &footer,
+                    if compared {
+                        compare_col_w
+                    } else {
+                        A4_W_PT - MARGIN_X_PT * 2.0
+                    },
+                    7.0,
+                )
                 .into_iter()
                 .next()
                 .unwrap_or_default();
-            draw_line(
-                &mut operations,
-                font_id,
-                &footer,
-                if compared { 440.945 } else { MARGIN_X_PT },
-                12.0,
-                7.0,
-                role_style(BlockRole::PageNumber, 1.0).color,
-            );
+                draw_line(
+                    &mut operations,
+                    font_id,
+                    &footer,
+                    if compared {
+                        compare_text_x
+                    } else {
+                        MARGIN_X_PT
+                    },
+                    12.0,
+                    7.0,
+                    role_style(BlockRole::PageNumber, 1.0).color,
+                );
+            }
             pages.push(PdfPage::new(
-                pt_to_mm(if compared { 841.89 } else { A4_W_PT }),
-                pt_to_mm(if compared { 595.28 } else { A4_H_PT }),
+                pt_to_mm(if compared { A4_H_PT } else { A4_W_PT }),
+                pt_to_mm(if compared { A4_W_PT } else { A4_H_PT }),
                 operations,
             ));
         }
     }
     let repeated = infer_repeated_furniture_texts(&part.document);
+    let mut inferred_furniture_count = 0usize;
+    let mut scanner_artifact_count = 0usize;
     for page in &part.document.pages {
         let compared = options.with_source;
         let source = part
@@ -1186,10 +1526,12 @@ fn render_pdf_part(
             .get(&page.index)
             .map(decode_source)
             .transpose()?;
+        let label = format_page_label(&part.name, page.index);
         if compared && source.is_none() {
-            return Err(AppError::Config(format!(
-                "{} · 第 {} 页原图缺失，无法生成对照",
-                part.name, page.index
+            return Err(AppError::Config(carpo_core::trf!(
+                "{}原图缺失，无法生成对照",
+                "{}: source image missing for comparison",
+                label
             )));
         }
         let size = if page.width > 0.0
@@ -1202,30 +1544,49 @@ fn render_pdf_part(
         } else {
             (A4_W_PT, A4_H_PT)
         };
-        let blocks: Vec<_> = ordered_blocks(page)
-            .into_iter()
-            .filter(|block| {
-                include_in_reading(classify(&block.label), options)
-                    && !should_skip_inferred_furniture(page, block, &repeated, options)
-                    && !is_known_scanner_artifact(&clean_block_text(&block.text))
-            })
-            .collect();
+        let mut blocks: Vec<(&LayoutBlock, BlockRole, Vec<Vec<String>>)> = Vec::new();
+        for block in ordered_blocks(page) {
+            let role = classify(&block.label);
+            if !include_in_reading(role, options) {
+                continue;
+            }
+            if should_skip_inferred_furniture(page, block, &repeated, options) {
+                inferred_furniture_count += 1;
+                continue;
+            }
+            if is_known_scanner_artifact(&clean_block_text(&block.text)) {
+                scanner_artifact_count += 1;
+                continue;
+            }
+            let rows = if role == BlockRole::Table {
+                table_rows(&block.text)
+            } else {
+                Vec::new()
+            };
+            if role == BlockRole::Image
+                && !options.include_images
+                && block_text(block).trim().is_empty()
+            {
+                continue;
+            }
+            blocks.push((block, role, rows));
+        }
         let positioned: Option<Vec<_>> = if page.dimensions_approximate {
             None
         } else {
             blocks
                 .iter()
-                .map(|block| {
+                .map(|(block, role, rows)| {
                     let rect = block_rect(page, block, size)?;
-                    let size = layout_font(font, block, &rect, options.font_scale)?;
-                    Some((*block, rect, size))
+                    let fs = layout_font(font, block, rows, &rect, font_scale)?;
+                    Some((*block, *role, rows, rect, fs))
                 })
                 .collect()
         };
         // Overlapping OCR boxes cannot be trusted as separate text regions.
         let overlaps = positioned.as_ref().is_some_and(|items| {
-            items.iter().enumerate().any(|(i, (_, a, _))| {
-                items[i + 1..].iter().any(|(_, b, _)| {
+            items.iter().enumerate().any(|(i, (_, _, _, a, _))| {
+                items[i + 1..].iter().any(|(_, _, _, b, _)| {
                     let area = (a.x.0 + a.width.0).min(b.x.0 + b.width.0) - a.x.0.max(b.x.0);
                     let height = (a.y.0 + a.height.0).min(b.y.0 + b.height.0) - a.y.0.max(b.y.0);
                     area > 0.0
@@ -1235,12 +1596,16 @@ fn render_pdf_part(
                 })
             })
         });
-        let label = format!("{} · 第 {} 页", part.name, page.index);
         if let Some(items) = positioned.filter(|_| !overlaps) {
             let offset = if compared { size.0 } else { 0.0 };
+            let footer_h = if options.include_page_number {
+                22.0
+            } else {
+                0.0
+            };
             let mut ops = Vec::new();
             if compared {
-                let (id, w, h) = add_image(doc, source.as_ref().unwrap().clone())?;
+                let (id, w, h) = add_image(doc, source.as_ref().unwrap())?;
                 place_image(
                     &mut ops,
                     &id,
@@ -1248,37 +1613,53 @@ fn render_pdf_part(
                     &Rect::from_wh(Pt(size.0), Pt(size.1)),
                 );
             }
-            for (block, mut rect, font_size) in items {
+            for (block, role, rows, mut rect, font_size) in items {
                 rect.x.0 += offset;
-                let role = classify(&block.label);
                 if role == BlockRole::Image {
-                    if let Some(crop) = source
+                    if !options.include_images {
+                        let caption = block_text(block);
+                        for (i, line) in wrap_measured(font, &caption, rect.width.0, font_size)
+                            .iter()
+                            .enumerate()
+                        {
+                            draw_line(
+                                &mut ops,
+                                font_id,
+                                line,
+                                rect.x.0,
+                                rect.y.0 + rect.height.0 - font_size - i as f32 * font_size * 1.35,
+                                font_size,
+                                role_style(BlockRole::FigureCaption, 1.0).color,
+                            );
+                        }
+                    } else if let Some(crop) = source
                         .as_ref()
                         .and_then(|image| image_crop(image, page, block))
                     {
-                        let (id, w, h) = add_image(doc, crop)?;
+                        let (id, w, h) = add_image(doc, &crop)?;
                         place_image(&mut ops, &id, (w, h), &rect);
                     } else {
-                        draw_cell(
-                            &mut ops,
-                            font_id,
-                            &["图片原图缺失".into()],
-                            &rect,
-                            font_size.min(8.0),
+                        let placeholder_size = font_size.min(8.0);
+                        let lines = wrap_measured(
+                            font,
+                            missing_img_label,
+                            (rect.width.0 - 8.0).max(placeholder_size),
+                            placeholder_size,
                         );
-                        warnings.push(format!("{label}：图片原图缺失"));
+                        draw_cell(&mut ops, font_id, &lines, &rect, placeholder_size);
+                        warnings.push(format!("{label}：{missing_img_label}"));
                     }
-                } else if role == BlockRole::Table && !table_rows(&block.text).is_empty() {
-                    draw_table(
-                        &mut ops,
-                        font_id,
-                        font,
-                        &table_rows(&block.text),
-                        &rect,
-                        font_size,
-                    );
+                } else if role == BlockRole::Table && !rows.is_empty() {
+                    draw_table(&mut ops, font_id, font, rows, &rect, font_size);
                 } else {
-                    let text = block_text(block);
+                    let text = if role == BlockRole::Table {
+                        clean_block_text(&strip_html(&block.text))
+                    } else {
+                        block_text(block)
+                    };
+                    if text.trim().is_empty() {
+                        continue;
+                    }
                     for (i, line) in wrap_measured(font, &text, rect.width.0, font_size)
                         .iter()
                         .enumerate()
@@ -1295,92 +1676,110 @@ fn render_pdf_part(
                     }
                 }
             }
-            // A footer outside source content preserves file/page identity in merged PDFs.
-            draw_line(
-                &mut ops,
-                font_id,
-                &label,
-                offset + 8.0,
-                -12.0,
-                8.0,
-                role_style(BlockRole::PageNumber, 1.0).color,
-            );
-            // Leave 22pt beneath the source canvas, shifting the page content up.
-            // The source-sized page itself remains unscaled.
-            for op in &mut ops {
-                if let Op::SetTextCursor { pos } = op {
-                    pos.y.0 += 22.0;
-                }
-                if let Op::UseXobject { transform, .. } = op {
-                    transform.translate_y =
-                        Some(Pt(transform.translate_y.unwrap_or(Pt(0.0)).0 + 22.0));
-                }
-                if let Op::DrawLine { line } = op {
-                    for point in &mut line.points {
-                        point.p.y.0 += 22.0;
-                    }
-                }
-            }
-            pages.push(PdfPage::new(
-                pt_to_mm(size.0 + offset),
-                pt_to_mm(size.1 + 22.0),
-                ops,
-            ));
-        } else {
-            let mut flow = Flow::new(font_id, font, options.margin_scale);
-            if compared {
-                flow.configure(
-                    A4_W_PT * 2.0,
-                    A4_H_PT,
-                    A4_W_PT + MARGIN_X_PT,
-                    A4_W_PT - MARGIN_X_PT * 2.0,
-                    MARGIN_TOP_PT,
-                );
-            }
-            flow.emit_anchor(&label, 1.0);
-            for block in blocks {
-                let role = classify(&block.label);
-                if role == BlockRole::Image {
-                    if let Some(crop) = source
-                        .as_ref()
-                        .and_then(|image| image_crop(image, page, block))
-                    {
-                        let (id, w, h) = add_image(doc, crop)?;
-                        flow.emit_image(&id, w, h);
-                    } else {
-                        flow.emit_block(BlockRole::Image, "图片原图缺失", 1.0);
-                        warnings.push(format!("{label}：图片原图缺失"));
-                    }
-                } else if role == BlockRole::Table {
-                    flow.emit_table(&table_rows(&block.text), &block.text, options.font_scale);
-                } else {
-                    flow.emit_block(role, &block_text(block), options.font_scale);
-                }
-            }
-            let source_id = source
-                .as_ref()
-                .filter(|_| compared)
-                .map(|image| add_image(doc, image.clone()))
-                .transpose()?;
-            for (index, mut ops) in flow.finish().into_iter().enumerate() {
-                let footer = format!("{label} · {}", index + 1);
-                let footer = wrap_measured(font, &footer, A4_W_PT - MARGIN_X_PT * 2.0, 7.0)
+            if options.include_page_number {
+                let truncated_label = wrap_measured(font, &label, (size.0 - 16.0).max(40.0), 8.0)
                     .into_iter()
                     .next()
                     .unwrap_or_default();
                 draw_line(
                     &mut ops,
                     font_id,
-                    &footer,
-                    if compared {
-                        A4_W_PT + MARGIN_X_PT
-                    } else {
-                        MARGIN_X_PT
-                    },
-                    20.0,
-                    7.0,
+                    &truncated_label,
+                    offset + 8.0,
+                    -12.0,
+                    8.0,
                     role_style(BlockRole::PageNumber, 1.0).color,
                 );
+                // Leave 22pt beneath the source canvas, shifting the page content up.
+                for op in &mut ops {
+                    if let Op::SetTextCursor { pos } = op {
+                        pos.y.0 += footer_h;
+                    }
+                    if let Op::UseXobject { transform, .. } = op {
+                        transform.translate_y =
+                            Some(Pt(transform.translate_y.unwrap_or(Pt(0.0)).0 + footer_h));
+                    }
+                    if let Op::DrawLine { line } = op {
+                        for point in &mut line.points {
+                            point.p.y.0 += footer_h;
+                        }
+                    }
+                }
+            }
+            pages.push(PdfPage::new(
+                pt_to_mm(size.0 + offset),
+                pt_to_mm(size.1 + footer_h),
+                ops,
+            ));
+        } else {
+            let mut flow = Flow::new(font_id, font, margin_scale);
+            if compared {
+                flow.configure(
+                    A4_H_PT,
+                    A4_W_PT + MARGIN_X_PT,
+                    A4_W_PT - MARGIN_X_PT * 2.0,
+                    MARGIN_TOP_PT,
+                );
+            }
+            if options.include_page_number {
+                flow.emit_anchor(&label, font_scale);
+            }
+            for (block, role, rows) in &blocks {
+                let role = *role;
+                if role == BlockRole::Image {
+                    let caption = block_text(block);
+                    if options.include_images {
+                        if let Some(crop) = source
+                            .as_ref()
+                            .and_then(|image| image_crop(image, page, block))
+                        {
+                            let (id, w, h) = add_image(doc, &crop)?;
+                            flow.emit_image(&id, w, h);
+                        } else {
+                            flow.emit_block(BlockRole::Image, missing_img_label, font_scale);
+                            warnings.push(format!("{label}：{missing_img_label}"));
+                        }
+                    }
+                    if !caption.trim().is_empty() {
+                        flow.emit_block(BlockRole::FigureCaption, &caption, font_scale);
+                    }
+                } else if role == BlockRole::Table {
+                    flow.emit_table(rows, &block.text, font_scale);
+                } else if role == BlockRole::Body && page.dimensions_approximate {
+                    flow.emit_rich_text(&block.text, font_scale);
+                } else {
+                    let text = block_text(block);
+                    if !text.trim().is_empty() {
+                        flow.emit_block(role, &text, font_scale);
+                    }
+                }
+            }
+            let source_id = source
+                .as_ref()
+                .filter(|_| compared)
+                .map(|image| add_image(doc, image))
+                .transpose()?;
+            for (index, mut ops) in flow.finish().into_iter().enumerate() {
+                if options.include_page_number {
+                    let footer = format!("{label} · {}", index + 1);
+                    let footer = wrap_measured(font, &footer, A4_W_PT - MARGIN_X_PT * 2.0, 7.0)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    draw_line(
+                        &mut ops,
+                        font_id,
+                        &footer,
+                        if compared {
+                            A4_W_PT + MARGIN_X_PT
+                        } else {
+                            MARGIN_X_PT
+                        },
+                        20.0,
+                        7.0,
+                        role_style(BlockRole::PageNumber, 1.0).color,
+                    );
+                }
                 if let Some((id, w, h)) = &source_id {
                     place_image(
                         &mut ops,
@@ -1401,6 +1800,20 @@ fn render_pdf_part(
                 ));
             }
         }
+    }
+    if inferred_furniture_count > 0 {
+        warnings.push(carpo_core::trf!(
+            "已过滤 {} 个重复页眉/页脚块",
+            "Filtered out {} repeated header/footer blocks",
+            inferred_furniture_count
+        ));
+    }
+    if scanner_artifact_count > 0 {
+        warnings.push(carpo_core::trf!(
+            "已过滤 {} 个扫描/封装元数据块",
+            "Filtered out {} scanner / container metadata blocks",
+            scanner_artifact_count
+        ));
     }
     Ok(())
 }
@@ -1518,7 +1931,7 @@ impl<'a> Flow<'a> {
         self.text_width
     }
 
-    fn configure(&mut self, _width: f32, height: f32, x: f32, text_width: f32, margin: f32) {
+    fn configure(&mut self, height: f32, x: f32, text_width: f32, margin: f32) {
         self.page_height = height;
         self.margin_x = x;
         self.text_width = text_width;
@@ -1546,8 +1959,7 @@ impl<'a> Flow<'a> {
 
     fn emit_block(&mut self, role: BlockRole, text: &str, font_scale: f32) {
         let style = role_style(role, font_scale);
-        let pdf_text = pdf_text_for_role(role, text);
-        self.emit_paragraph(&pdf_text, style);
+        self.emit_paragraph(text, style);
     }
 
     fn emit_paragraph(&mut self, text: &str, style: RoleStyle) {
@@ -1557,35 +1969,38 @@ impl<'a> Flow<'a> {
             self.y -= style.gap_before;
         }
         let font_id = self.font_id;
-        // Reserve the indent during measurement as well as drawing.
-        let lines = wrap_measured(
-            self.font,
-            text,
-            (self.content_width() - style.indent).max(style.size),
-            style.size,
-        );
-        for (idx, line) in lines.iter().enumerate() {
-            self.ensure(line_h);
-            self.started = true;
-            let baseline = self.y - style.size;
-            let x = self.margin_x + if idx == 0 { style.indent } else { 0.0 };
-            draw_line(
-                &mut self.cur,
-                font_id,
-                line,
-                x,
-                baseline,
-                style.size,
-                style.color.clone(),
-            );
-            self.y -= line_h;
+        let full_w = self.content_width().max(style.size);
+        let first_w = (full_w - style.indent).max(style.size);
+        for paragraph in text.split('\n') {
+            if paragraph.trim().is_empty() {
+                self.y -= style.size * 0.5;
+                continue;
+            }
+            let lines = wrap_measured_indented(self.font, paragraph, first_w, full_w, style.size);
+            for (idx, line) in lines.iter().enumerate() {
+                self.ensure(line_h);
+                self.started = true;
+                let baseline = self.y - style.size;
+                let x = self.margin_x + if idx == 0 { style.indent } else { 0.0 };
+                draw_line(
+                    &mut self.cur,
+                    font_id,
+                    line,
+                    x,
+                    baseline,
+                    style.size,
+                    style.color.clone(),
+                );
+                self.y -= line_h;
+            }
         }
         self.y -= style.gap_after;
     }
 
     fn emit_image(&mut self, id: &XObjectId, width: u32, height: u32) {
-        let scale = (self.content_width() / width.max(1) as f32)
-            .min((self.page_height - self.margin_top - self.margin_bottom) / height.max(1) as f32);
+        let avail_h = (self.page_height - self.margin_top - self.margin_bottom).max(1.0);
+        let scale =
+            (self.content_width() / width.max(1) as f32).min(avail_h / height.max(1) as f32);
         let h = height as f32 * scale;
         self.ensure(h);
         let rect = Rect::from_xywh(
@@ -1601,11 +2016,10 @@ impl<'a> Flow<'a> {
 
     fn emit_table(&mut self, rows: &[Vec<String>], original: &str, font_scale: f32) {
         if rows.is_empty() {
-            self.emit_block(
-                BlockRole::Table,
-                &pdf_text_for_role(BlockRole::Table, original),
-                font_scale,
-            );
+            let plain = clean_block_text(&strip_html(original));
+            if !plain.is_empty() {
+                self.emit_paragraph(&plain, role_style(BlockRole::Table, font_scale));
+            }
             return;
         }
         let size = (9.5 * font_scale).clamp(8.0, 16.0);
@@ -1613,8 +2027,9 @@ impl<'a> Flow<'a> {
         let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
         let width = self.content_width() / cols as f32;
         if width < size + 8.0 {
+            let style = role_style(BlockRole::Table, font_scale);
             for row in rows {
-                self.emit_block(BlockRole::Table, &row.join(" | "), font_scale);
+                self.emit_paragraph(&row.join(" | "), style.clone());
             }
             return;
         }
@@ -1670,19 +2085,26 @@ impl<'a> Flow<'a> {
     }
 
     fn emit_rich_text(&mut self, text: &str, scale: f32) {
-        let mut rest = text;
-        while let Some(start) = rest.to_ascii_lowercase().find("<table") {
-            self.emit_markdown_lines(&rest[..start], scale);
-            let table = &rest[start..];
-            let Some(end) = table.to_ascii_lowercase().find("</table>") else {
-                self.emit_markdown_lines(table, scale);
+        let lower = text.to_ascii_lowercase();
+        let mut cursor = 0usize;
+        while let Some(rel_start) = lower[cursor..].find("<table") {
+            let start = cursor + rel_start;
+            self.emit_markdown_lines(&text[cursor..start], scale);
+            let Some(rel_close) = lower[start..].find("</table") else {
+                self.emit_markdown_lines(&text[start..], scale);
                 return;
             };
-            let end = end + "</table>".len();
-            self.emit_table(&table_rows(&table[..end]), &table[..end], scale);
-            rest = &table[end..];
+            let close_start = start + rel_close;
+            let Some(gt_rel) = lower[close_start..].find('>') else {
+                self.emit_markdown_lines(&text[start..], scale);
+                return;
+            };
+            let end = close_start + gt_rel + 1;
+            let slice = &text[start..end];
+            self.emit_table(&table_rows(slice), slice, scale);
+            cursor = end;
         }
-        self.emit_markdown_lines(rest, scale);
+        self.emit_markdown_lines(&text[cursor..], scale);
     }
 
     fn emit_markdown_lines(&mut self, text: &str, scale: f32) {
@@ -1702,12 +2124,16 @@ impl<'a> Flow<'a> {
                 self.y -= 5.0;
                 continue;
             }
-            let (role, body) = if line.starts_with('#') {
-                (BlockRole::Heading, line.trim_start_matches('#').trim())
-            } else {
-                (BlockRole::Body, line)
-            };
-            self.emit_block(role, &clean_block_text(&strip_html(body)), scale);
+            let (role, body) =
+                if line.starts_with('#') && line.trim_start_matches('#').starts_with([' ', '\t']) {
+                    (BlockRole::Heading, line.trim_start_matches('#').trim())
+                } else {
+                    (BlockRole::Body, line)
+                };
+            let cleaned = clean_block_text(&strip_html(body));
+            if !cleaned.is_empty() {
+                self.emit_block(role, &cleaned, scale);
+            }
         }
         if !table.is_empty() {
             self.emit_table(&table_rows(&table), &table, scale);
@@ -1746,84 +2172,21 @@ fn draw_line(
     ops.push(Op::EndTextSection);
 }
 
-fn pdf_text_for_role(role: BlockRole, text: &str) -> String {
-    if role == BlockRole::Table && looks_like_html_table(text) {
-        let plain = html_table_to_plain_text(text);
-        if !plain.trim().is_empty() {
-            return plain;
-        }
-    }
-    text.to_string()
-}
-
 fn looks_like_html_table(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("<table") || lower.contains("<tr") || lower.contains("<td")
 }
 
-fn html_table_to_plain_text(text: &str) -> String {
-    let mut out = String::new();
-    let mut tag = String::new();
-    let mut in_tag = false;
-
-    for ch in text.chars() {
-        if in_tag {
-            if ch == '>' {
-                apply_html_table_tag(&mut out, &tag);
-                tag.clear();
-                in_tag = false;
-            } else {
-                tag.push(ch);
-            }
-            continue;
-        }
-        if ch == '<' {
-            in_tag = true;
-        } else {
-            out.push(ch);
-        }
-    }
-
-    normalize_table_text(&decode_basic_html_entities(&out))
-}
-
-fn apply_html_table_tag(out: &mut String, raw_tag: &str) {
-    let tag = raw_tag
-        .trim()
-        .trim_start_matches('/')
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match tag.as_str() {
-        "tr" if !out.ends_with('\n') => out.push('\n'),
-        "td" | "th" if !out.ends_with('|') && !out.ends_with('\n') => out.push('|'),
-        "br" => out.push('\n'),
-        _ => {}
-    }
-}
-
-fn normalize_table_text(text: &str) -> String {
-    text.lines()
-        .map(|line| {
-            line.split('|')
-                .map(str::trim)
-                .filter(|cell| !cell.is_empty())
-                .collect::<Vec<_>>()
-                .join(" | ")
-        })
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
+/// Decodes basic HTML entities. `&amp;` MUST run last so double-escaped
+/// sequences such as `&amp;lt;` decode to `&lt;` instead of `<`.
 fn decode_basic_html_entities(text: &str) -> String {
     text.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn estimated_char_width(ch: char) -> f32 {
@@ -1940,11 +2303,6 @@ fn one_line(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn validate_target(target_path: &str, document: &LayoutDocument) -> AppResult<PathBuf> {
-    if target_path.trim().is_empty() {
-        return Err(AppError::Config(
-            carpo_core::tr!("缺少导出路径", "No export path given").into(),
-        ));
-    }
     if document.pages.is_empty() {
         return Err(AppError::Config(
             carpo_core::tr!(
@@ -1954,31 +2312,7 @@ fn validate_target(target_path: &str, document: &LayoutDocument) -> AppResult<Pa
             .into(),
         ));
     }
-    let path = PathBuf::from(target_path);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            return Err(AppError::FileNotFound(parent.display().to_string()));
-        }
-    }
-    Ok(path)
-}
-
-fn collect_item_chars(items: &[ReadingItem]) -> BTreeSet<char> {
-    let mut chars: BTreeSet<char> = carpo_core::tr!(
-        "Carpo源文件第页〔〕［］图表格未嵌入",
-        "Carpo[]:Source page image table not embedded"
-    )
-    .chars()
-    .collect();
-    for item in items {
-        if let Some(text) = &item.text {
-            chars.extend(text.chars().filter(|c| !c.is_control()));
-        }
-        if let Some(anchor) = &item.anchor {
-            chars.extend(anchor.chars().filter(|c| !c.is_control()));
-        }
-    }
-    chars
+    validate_target_path_only(target_path)
 }
 
 fn push_missing_char_warning(loaded_font: &LoadedFont, warnings: &mut Vec<String>) {
@@ -2000,7 +2334,7 @@ fn push_missing_char_warning(loaded_font: &LoadedFont, warnings: &mut Vec<String
     ));
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FontCandidate {
     path: PathBuf,
     index: u32,
@@ -2012,13 +2346,113 @@ struct LoadedFont {
     missing_chars: Vec<char>,
 }
 
+/// Extracts a standalone single-face TrueType `sfnt` stream from either a
+/// `.ttf` file or a TrueType `.ttc` collection.
+///
+/// `printpdf` (with `default-features = false`) always embeds `ParsedFont`
+/// bytes verbatim under `/Subtype /CIDFontType2` + `/FontFile2`, which per
+/// ISO 32000-1 requires a single TrueType `sfnt` stream — never a `ttcf`
+/// collection or a CFF (`OTTO`) OpenType font. Unpacking `.ttc` faces here
+/// makes system collections (`msyh.ttc`, `simsun.ttc`, `Songti.ttc`,
+/// `STHeiti`) both PDF-spec compliant and dramatically smaller (one face
+/// instead of the whole collection), while cleanly skipping CFF faces.
+fn extract_truetype_face(bytes: &[u8], index: u32) -> Option<Vec<u8>> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let tag = &bytes[0..4];
+    if tag == [0x00, 0x01, 0x00, 0x00] || tag == b"true" {
+        if index != 0 {
+            return None;
+        }
+        Face::parse(bytes, 0).ok()?;
+        return Some(bytes.to_vec());
+    }
+    if tag != b"ttcf" {
+        // Rejects CFF OpenType (`OTTO`) and unknown formats.
+        return None;
+    }
+    let num_fonts = u32::from_be_bytes(bytes[8..12].try_into().ok()?);
+    if index >= num_fonts {
+        return None;
+    }
+    let off_pos = 12usize.checked_add((index as usize).checked_mul(4)?)?;
+    if off_pos.checked_add(4)? > bytes.len() {
+        return None;
+    }
+    let face_offset = u32::from_be_bytes(bytes[off_pos..off_pos + 4].try_into().ok()?) as usize;
+    if face_offset.checked_add(12)? > bytes.len() {
+        return None;
+    }
+    let sfnt_tag = &bytes[face_offset..face_offset + 4];
+    if sfnt_tag != [0x00, 0x01, 0x00, 0x00] && sfnt_tag != b"true" {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([bytes[face_offset + 4], bytes[face_offset + 5]]) as usize;
+    let dir_len = num_tables.checked_mul(16)?;
+    let dir_end = face_offset.checked_add(12)?.checked_add(dir_len)?;
+    if dir_end > bytes.len() {
+        return None;
+    }
+
+    let mut total_size = 12usize.checked_add(dir_len)?;
+    for i in 0..num_tables {
+        let rec = face_offset + 12 + i * 16;
+        let orig_offset = u32::from_be_bytes(bytes[rec + 8..rec + 12].try_into().ok()?) as usize;
+        let length = u32::from_be_bytes(bytes[rec + 12..rec + 16].try_into().ok()?) as usize;
+        if orig_offset.checked_add(length)? > bytes.len() {
+            return None;
+        }
+        let padded = (length + 3) & !3;
+        total_size = total_size.checked_add(padded)?;
+    }
+
+    let mut out = Vec::with_capacity(total_size);
+    out.extend_from_slice(&bytes[face_offset..face_offset + 12]);
+    out.resize(12 + dir_len, 0);
+
+    for i in 0..num_tables {
+        let rec = face_offset + 12 + i * 16;
+        let orig_offset = u32::from_be_bytes(bytes[rec + 8..rec + 12].try_into().ok()?) as usize;
+        let length = u32::from_be_bytes(bytes[rec + 12..rec + 16].try_into().ok()?) as usize;
+        let new_offset = u32::try_from(out.len()).ok()?;
+        let dst_rec = 12 + i * 16;
+        out[dst_rec..dst_rec + 8].copy_from_slice(&bytes[rec..rec + 8]);
+        out[dst_rec + 8..dst_rec + 12].copy_from_slice(&new_offset.to_be_bytes());
+        out[dst_rec + 12..dst_rec + 16].copy_from_slice(&(length as u32).to_be_bytes());
+        out.extend_from_slice(&bytes[orig_offset..orig_offset + length]);
+        let pad = (4 - (length % 4)) % 4;
+        out.extend(std::iter::repeat(0u8).take(pad));
+    }
+
+    Face::parse(&out, 0).ok()?;
+    Some(out)
+}
+
+type FontFaceCache = BTreeMap<(PathBuf, u32), Option<Arc<[u8]>>>;
+
+fn cached_truetype_face(candidate: &FontCandidate) -> Option<Arc<[u8]>> {
+    static CACHE: OnceLock<Mutex<FontFaceCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let key = (candidate.path.clone(), candidate.index);
+    if let Some(hit) = cache.lock().unwrap().get(&key) {
+        return hit.clone();
+    }
+    let loaded = fs::read(&candidate.path)
+        .ok()
+        .and_then(|raw| extract_truetype_face(&raw, candidate.index))
+        .map(Arc::<[u8]>::from);
+    cache.lock().unwrap().insert(key, loaded.clone());
+    loaded
+}
+
 fn load_cjk_font(required_chars: &BTreeSet<char>) -> AppResult<LoadedFont> {
-    let mut best: Option<(FontCandidate, Vec<u8>, usize)> = None;
+    let mut best: Option<(FontCandidate, Arc<[u8]>, usize)> = None;
     for candidate in font_candidates() {
-        let Ok(bytes) = fs::read(&candidate.path) else {
+        let Some(bytes) = cached_truetype_face(&candidate) else {
             continue;
         };
-        let Ok(face) = Face::parse(&bytes, candidate.index) else {
+        let Ok(face) = Face::parse(&bytes, 0) else {
             continue;
         };
         let supported = required_chars
@@ -2026,7 +2460,7 @@ fn load_cjk_font(required_chars: &BTreeSet<char>) -> AppResult<LoadedFont> {
             .filter(|ch| face.glyph_index(**ch).is_some())
             .count();
         if supported == required_chars.len() {
-            return build_loaded_font(candidate, bytes, required_chars);
+            return Ok(build_loaded_font(candidate, &bytes, &face, required_chars));
         }
         if best
             .as_ref()
@@ -2038,7 +2472,10 @@ fn load_cjk_font(required_chars: &BTreeSet<char>) -> AppResult<LoadedFont> {
 
     if let Some((candidate, bytes, supported)) = best {
         if supported > 0 {
-            return build_loaded_font(candidate, bytes, required_chars);
+            let face = Face::parse(&bytes, 0).map_err(|e| {
+                AppError::Internal(format!("parse font {}: {e:?}", candidate.path.display()))
+            })?;
+            return Ok(build_loaded_font(candidate, &bytes, &face, required_chars));
         }
     }
 
@@ -2053,12 +2490,10 @@ fn load_cjk_font(required_chars: &BTreeSet<char>) -> AppResult<LoadedFont> {
 
 fn build_loaded_font(
     candidate: FontCandidate,
-    bytes: Vec<u8>,
+    bytes: &[u8],
+    face: &Face<'_>,
     required_chars: &BTreeSet<char>,
-) -> AppResult<LoadedFont> {
-    let face = Face::parse(&bytes, candidate.index).map_err(|e| {
-        AppError::Internal(format!("parse font {}: {e:?}", candidate.path.display()))
-    })?;
+) -> LoadedFont {
     let units_per_em = face.units_per_em();
     let metrics = FontMetrics {
         ascent: face.ascender(),
@@ -2079,8 +2514,8 @@ fn build_loaded_font(
         }
     }
     let font = ParsedFont::with_glyph_data(
-        bytes,
-        candidate.index,
+        bytes.to_vec(),
+        0,
         candidate
             .path
             .file_name()
@@ -2091,11 +2526,11 @@ fn build_loaded_font(
         units_per_em,
         metrics,
     );
-    Ok(LoadedFont {
+    LoadedFont {
         font,
         path: candidate.path,
         missing_chars,
-    })
+    }
 }
 
 fn font_candidates() -> Vec<FontCandidate> {
@@ -2136,8 +2571,13 @@ fn font_candidates() -> Vec<FontCandidate> {
     {
         out.extend(
             [
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
                 "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSerifSC-Regular.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
                 "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             ]
@@ -2275,8 +2715,10 @@ mod tests {
         assert_eq!(texts, vec!["正文一", "正文二", "正文三"]);
         assert!(warnings.iter().any(|w| w.contains("重复页眉/页脚")));
 
-        let mut opts = LayoutPdfExportOptions::default();
-        opts.include_header = true;
+        let opts = LayoutPdfExportOptions {
+            include_header: true,
+            ..Default::default()
+        };
         let mut warnings = Vec::new();
         let items = build_reading_items(&d, &opts, &mut warnings);
         let texts = items
@@ -2377,8 +2819,10 @@ mod tests {
             blocks: vec![],
             dimensions_approximate: false,
         }]);
-        let mut opts = LayoutPdfExportOptions::default();
-        opts.include_page_number = false;
+        let opts = LayoutPdfExportOptions {
+            include_page_number: false,
+            ..Default::default()
+        };
         let mut warnings = Vec::new();
         let items = build_reading_items(&d, &opts, &mut warnings);
         assert!(items.is_empty());
@@ -2815,6 +3259,204 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(fs::read(target).unwrap(), b"existing document");
+    }
+
+    #[test]
+    fn extract_truetype_face_rejects_cff_and_unpacks_ttc() {
+        let mut fake_cff = b"OTTO".to_vec();
+        fake_cff.extend_from_slice(&[0u8; 64]);
+        assert!(extract_truetype_face(&fake_cff, 0).is_none());
+
+        #[cfg(target_os = "macos")]
+        {
+            let ttc_path = std::path::Path::new("/System/Library/Fonts/Supplemental/Songti.ttc");
+            if ttc_path.exists() {
+                let raw = fs::read(ttc_path).unwrap();
+                let unpacked = extract_truetype_face(&raw, 0).expect("Songti.ttc face 0 unpacked");
+                assert!(
+                    unpacked[0..4] == [0x00, 0x01, 0x00, 0x00] || &unpacked[0..4] == b"true",
+                    "unpacked face must be standalone TrueType sfnt, not ttcf"
+                );
+                assert!(unpacked.len() < raw.len());
+                assert!(Face::parse(&unpacked, 0).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn strip_html_preserves_bare_lt_and_decodes_amp_last() {
+        assert_eq!(
+            strip_html("条件 a < b 且 &amp;lt; 保留<br/>次行"),
+            "条件 a < b 且 &lt; 保留\n次行"
+        );
+        // Clean block text preserves #123 and balanced emphasis while stripping ATX headings.
+        assert_eq!(clean_block_text("## **标题**"), "标题");
+        assert_eq!(
+            clean_block_text("#123 与 **甲** 和 **乙**"),
+            "#123 与 **甲** 和 **乙**"
+        );
+    }
+
+    #[test]
+    fn vertical_title_repair_runs_through_reading_items_and_block_text() {
+        let page = LayoutPage {
+            index: 1,
+            width: 1000.0,
+            height: 1500.0,
+            blocks: vec![block(
+                "paragraph_title",
+                "<div>新聞<br/>之<br/>採<br/>集</div>",
+                [100.0, 100.0, 200.0, 500.0],
+                Some(1),
+            )],
+            dimensions_approximate: false,
+        };
+        let mut warnings = Vec::new();
+        let items = build_reading_items(
+            &doc(vec![page.clone()]),
+            &LayoutPdfExportOptions::default(),
+            &mut warnings,
+        );
+        let texts: Vec<_> = items.iter().filter_map(|i| i.text.as_deref()).collect();
+        assert_eq!(texts, vec!["新聞之採集"]);
+        assert_eq!(block_text(&page.blocks[0]), "新聞之採集");
+    }
+
+    #[test]
+    fn table_rows_handles_self_closing_td_br_empty_table_and_markdown_pipes() {
+        let html = "<table><tr><td>甲<br />乙</td><td/><td>丙</td></tr></table>";
+        assert_eq!(table_rows(html), vec![vec!["甲\n乙", "", "丙"]]);
+        assert!(table_rows("<table></table>").is_empty());
+
+        let md = "| 项目 | 数值 |\n| --- | --- |\n| A\\|B | - |";
+        assert_eq!(table_rows(md), vec![vec!["项目", "数值"], vec!["A|B", "-"]]);
+    }
+
+    #[test]
+    fn render_pdf_part_honors_page_number_images_empty_name_and_edited_tables() {
+        let mut part = sample_part();
+        part.name = String::new();
+        part.document.pages[0].blocks.push(block(
+            "image",
+            "图注：老照片",
+            [500.0, 980.0, 940.0, 1280.0],
+            Some(6),
+        ));
+        part.document.pages[0].blocks.push(block(
+            "table",
+            "<table></table>",
+            [500.0, 1290.0, 940.0, 1340.0],
+            Some(7),
+        ));
+
+        let chars = (32u8..127)
+            .map(char::from)
+            .chain("第页续图片原图缺失正文图注老照片项目数值甲乙 ·：〔〕（）".chars())
+            .collect();
+        let font = load_cjk_font(&chars).unwrap();
+        let mut document = PdfDocument::new("test");
+        let id = document.add_font(&font.font);
+
+        // 1) include_page_number = false, include_images = false
+        let mut pages = Vec::new();
+        render_pdf_part(
+            &mut document,
+            &id,
+            &font.font,
+            &part,
+            &LayoutPdfExportOptions {
+                include_page_number: false,
+                include_images: false,
+                include_header: true,
+                include_footer: true,
+                ..Default::default()
+            },
+            &mut pages,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let txt = rendered_text(&pages);
+        assert!(
+            !txt.contains("第 7 页"),
+            "page number should be omitted: {txt}"
+        );
+        assert!(
+            !txt.contains("<table"),
+            "empty HTML table must not emit raw tags: {txt}"
+        );
+        assert!(
+            txt.contains("图注：老照片"),
+            "image caption should remain when include_images is false"
+        );
+        assert!(
+            pages
+                .iter()
+                .flat_map(|p| &p.ops)
+                .all(|op| !matches!(op, Op::UseXobject { .. })),
+            "image XObject should not be drawn when include_images is false"
+        );
+
+        // 2) include_page_number = true with empty part.name → no leading " · "
+        let mut pages_named = Vec::new();
+        render_pdf_part(
+            &mut document,
+            &id,
+            &font.font,
+            &part,
+            &LayoutPdfExportOptions {
+                include_page_number: true,
+                include_images: false,
+                ..Default::default()
+            },
+            &mut pages_named,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let txt_named = rendered_text(&pages_named);
+        assert!(txt_named.contains("第 7 页"), "{txt_named}");
+        assert!(
+            !txt_named.contains(" · 第 7 页"),
+            "empty part name must not leave leading separator: {txt_named}"
+        );
+
+        // 3) Approximate edited whole-file page with Markdown table renders cells via emit_rich_text
+        let edited_part = PdfExportPart {
+            name: "Edited".into(),
+            document: doc(vec![LayoutPage {
+                index: 1,
+                width: 1000.0,
+                height: 1400.0,
+                dimensions_approximate: true,
+                blocks: vec![block(
+                    "text",
+                    "正文\n\n| 项目 | 数值 |\n| --- | --- |\n| 甲 | 42 |",
+                    [0.0, 0.0, 1000.0, 1400.0],
+                    Some(1),
+                )],
+            }]),
+            source_images: BTreeMap::new(),
+            articles: Vec::new(),
+        };
+        let mut edited_pages = Vec::new();
+        render_pdf_part(
+            &mut document,
+            &id,
+            &font.font,
+            &edited_part,
+            &LayoutPdfExportOptions::default(),
+            &mut edited_pages,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let edited_txt = rendered_text(&edited_pages);
+        assert!(
+            edited_txt.contains("项目") && edited_txt.contains("42"),
+            "{edited_txt}"
+        );
+        assert!(
+            !edited_txt.contains("| --- |"),
+            "markdown table separator must not be drawn verbatim: {edited_txt}"
+        );
     }
 
     /// Generate the same samples used for visual and Unicode extraction checks.

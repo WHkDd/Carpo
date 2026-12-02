@@ -70,7 +70,10 @@ struct Choice {
 
 #[derive(Deserialize)]
 struct ChoiceMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -108,23 +111,39 @@ pub async fn recognize(
     provider_label: &str,
     cancel: &CancellationToken,
 ) -> AppResult<String> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(AppError::Cancelled(provider_label.into())),
-        result = recognize_inner(client, base_url, key, model, prompt, image_bytes, provider_label) => result,
-    }
+    let data_url = format!("data:image/jpeg;base64,{}", STANDARD.encode(image_bytes));
+    recognize_data_url(
+        client,
+        base_url,
+        key,
+        model,
+        prompt,
+        &data_url,
+        provider_label,
+        cancel,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn recognize_inner(
+pub(crate) async fn recognize_data_url(
     client: &reqwest::Client,
     base_url: &str,
     key: &str,
     model: &str,
     prompt: &str,
-    image_bytes: &[u8],
+    data_url: &str,
     provider_label: &str,
+    cancel: &CancellationToken,
 ) -> AppResult<String> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AppError::Cancelled(provider_label.into())),
+        result = recognize_inner(client, base_url, key, model, prompt, data_url, provider_label) => result,
+    }
+}
+
+fn validate_credentials(key: &str, model: &str, provider_label: &str) -> AppResult<()> {
     if key.is_empty() {
         return Err(AppError::Config(crate::trf!(
             "{}：尚未配置 API Key，请在设置中填入。",
@@ -139,15 +158,28 @@ async fn recognize_inner(
             provider_label
         )));
     }
+    Ok(())
+}
 
-    let data_url = format!("data:image/jpeg;base64,{}", STANDARD.encode(image_bytes));
+#[allow(clippy::too_many_arguments)]
+async fn recognize_inner(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: &str,
+    model: &str,
+    prompt: &str,
+    data_url: &str,
+    provider_label: &str,
+) -> AppResult<String> {
+    validate_credentials(key, model, provider_label)?;
+
     let body = ChatRequest {
         model,
         messages: vec![Message {
             role: "user",
             content: MessageContent::Parts(vec![
                 ContentPart::ImageUrl {
-                    image_url: ImageUrlData { url: &data_url },
+                    image_url: ImageUrlData { url: data_url },
                 },
                 ContentPart::Text { text: prompt },
             ]),
@@ -156,6 +188,14 @@ async fn recognize_inner(
     };
 
     post_chat(client, base_url, key, &body, provider_label).await
+}
+
+pub(crate) fn is_transient_send_error(e: &reqwest::Error) -> bool {
+    e.is_timeout() || e.is_connect() || e.is_request()
+}
+
+pub(crate) fn is_transient_body_error(e: &reqwest::Error) -> bool {
+    e.is_timeout() || e.is_body()
 }
 
 /// Sends one chat-completions body and reduces the response to its text.
@@ -174,14 +214,13 @@ async fn post_chat(
     let resp = client
         .post(&url)
         .bearer_auth(key)
-        .header("Content-Type", "application/json")
         .json(body)
         .send()
         .await
         .map_err(|e| AppError::Ocr {
             provider: provider_label.into(),
-            message: format!("network: {e}"),
-            retryable: e.is_timeout() || e.is_connect(),
+            message: upstream_detail(|| format!("network: {e}")),
+            retryable: is_transient_send_error(&e),
         })?;
 
     let status = resp.status();
@@ -190,18 +229,20 @@ async fn post_chat(
         let body = resp.text().await.unwrap_or_default();
         return Err(AppError::Ocr {
             provider: provider_label.into(),
-            message: format!(
-                "HTTP {status}: {}",
-                body.chars().take(200).collect::<String>()
-            ),
+            message: upstream_detail(|| {
+                format!(
+                    "HTTP {status}: {}",
+                    body.chars().take(200).collect::<String>()
+                )
+            }),
             retryable,
         });
     }
 
     let parsed: ChatResponse = resp.json().await.map_err(|e| AppError::Ocr {
         provider: provider_label.into(),
-        message: format!("parse: {e}"),
-        retryable: false,
+        message: upstream_detail(|| format!("parse: {e}")),
+        retryable: is_transient_body_error(&e),
     })?;
 
     choice_text(parsed, provider_label)
@@ -235,7 +276,24 @@ fn choice_text(parsed: ChatResponse, provider_label: &str) -> AppResult<String> 
             retryable: false,
         });
     }
-    Ok(choice.message.content.trim().to_string())
+    let trimmed = choice.message.content.unwrap_or_default();
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        if let Some(refusal) = choice
+            .message
+            .refusal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(AppError::Ocr {
+                provider: provider_label.into(),
+                message: format!("refusal: {refusal}"),
+                retryable: false,
+            });
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 /// One chat-completions call for the proofread pass. Shares the
@@ -262,11 +320,43 @@ pub async fn chat_text(
     provider_label: &str,
     cancel: &CancellationToken,
 ) -> AppResult<String> {
+    let data_urls: Vec<String> = images_b64
+        .iter()
+        .map(|b64| format!("data:image/jpeg;base64,{b64}"))
+        .collect();
+    chat_text_data_urls(
+        client,
+        base_url,
+        key,
+        model,
+        system_prompt,
+        user_prompt,
+        &data_urls,
+        max_tokens,
+        provider_label,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn chat_text_data_urls(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    data_urls: &[String],
+    max_tokens: u32,
+    provider_label: &str,
+    cancel: &CancellationToken,
+) -> AppResult<String> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(AppError::Cancelled(provider_label.into())),
         result = chat_text_inner(
-            client, base_url, key, model, system_prompt, user_prompt, images_b64,
+            client, base_url, key, model, system_prompt, user_prompt, data_urls,
             max_tokens, provider_label,
         ) => result,
     }
@@ -280,31 +370,11 @@ async fn chat_text_inner(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
-    images_b64: &[String],
+    data_urls: &[String],
     max_tokens: u32,
     provider_label: &str,
 ) -> AppResult<String> {
-    if key.is_empty() {
-        return Err(AppError::Config(crate::trf!(
-            "{}：尚未配置 API Key，请在设置中填入。",
-            "{}: no API key configured — set one in Settings.",
-            provider_label
-        )));
-    }
-    if model.is_empty() {
-        return Err(AppError::Config(crate::trf!(
-            "{}：尚未配置模型。",
-            "{}: no model configured.",
-            provider_label
-        )));
-    }
-
-    // Built up front so the parts below can borrow them: `ContentPart` holds
-    // `&str`, and a URL formatted inside the `map` would not outlive the body.
-    let data_urls: Vec<String> = images_b64
-        .iter()
-        .map(|b64| format!("data:image/jpeg;base64,{b64}"))
-        .collect();
+    validate_credentials(key, model, provider_label)?;
 
     let user_content = if data_urls.is_empty() {
         MessageContent::Text(user_prompt)
@@ -384,7 +454,7 @@ pub async fn list_models(
         .map_err(|e| AppError::Ocr {
             provider: provider_label.into(),
             message: upstream_detail(|| format!("network: {e}")),
-            retryable: e.is_timeout() || e.is_connect(),
+            retryable: is_transient_send_error(&e),
         })?;
 
     let status = resp.status();
@@ -399,7 +469,7 @@ pub async fn list_models(
     let parsed: ModelsResponse = resp.json().await.map_err(|e| AppError::Ocr {
         provider: provider_label.into(),
         message: upstream_detail(|| format!("models parse: {e}")),
-        retryable: false,
+        retryable: is_transient_body_error(&e),
     })?;
 
     let mut ids: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
@@ -645,5 +715,71 @@ mod tests {
             }
             other => panic!("expected Ocr, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn choice_handles_null_content_with_and_without_refusal() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": { "content": null, "refusal": "policy blocked" },
+                    "finish_reason": "stop"
+                }]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": { "content": null },
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let err = chat_text(
+            &reqwest::Client::new(),
+            &server.uri(),
+            "sk",
+            "m",
+            "sys",
+            "user",
+            &[],
+            1024,
+            "openai",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            AppError::Ocr {
+                message, retryable, ..
+            } => {
+                assert!(message.contains("policy blocked"), "{message}");
+                assert!(!retryable);
+            }
+            other => panic!("expected Ocr refusal, got {other:?}"),
+        }
+
+        let empty = chat_text(
+            &reqwest::Client::new(),
+            &server.uri(),
+            "sk",
+            "m",
+            "sys",
+            "user",
+            &[],
+            1024,
+            "openai",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty, "");
     }
 }

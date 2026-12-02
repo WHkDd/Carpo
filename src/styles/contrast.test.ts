@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { ACTIVE_ROW } from "@/lib/utils";
 
 /**
  * Guards both themes' contrast against WCAG 2.1 §1.4.3 (4.5:1 for body text)
@@ -150,5 +151,25 @@ describe.each([
     );
     expect(ratio).toBeGreaterThanOrEqual(3);
     expect(ratio).toBeLessThan(4.5);
+  });
+});
+
+describe("dark active-row contrast (--surface-overlay)", () => {
+  const surfaceOverlay = hslToRgb(tokenOf(dark, "surface-overlay"));
+
+  it("gives ACTIVE_ROW a dark surface instead of keeping bg-white", () => {
+    expect(ACTIVE_ROW).toContain("dark:bg-surface-overlay");
+  });
+
+  const activeRowText: Array<[string, string]> = [
+    ["foreground", "body text"],
+    ["foreground-muted", "secondary labels"],
+    ["foreground-subtle", "file extensions, block counts, page badges"],
+  ];
+
+  it.each(activeRowText)("%s meets AA on dark --surface-overlay (%s)", (name) => {
+    expect(
+      contrast(hslToRgb(tokenOf(dark, name)), surfaceOverlay)
+    ).toBeGreaterThanOrEqual(4.5);
   });
 });

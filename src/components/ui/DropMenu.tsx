@@ -148,8 +148,9 @@ export function computeMenuPosition({
   align,
 }: ComputeMenuPositionArgs): ComputeMenuPositionResult {
   const margin = MENU_VIEWPORT_MARGIN;
-  const availableAbove = triggerRect.top - margin;
-  const availableBelow = viewport.height - triggerRect.bottom - margin;
+  const availableAbove = triggerRect.top - margin - MENU_TRIGGER_GAP;
+  const availableBelow =
+    viewport.height - triggerRect.bottom - margin - MENU_TRIGGER_GAP;
   const fits = (side: DropMenuPlacement): boolean =>
     menuSize.height <= (side === "top" ? availableAbove : availableBelow);
 
@@ -238,8 +239,8 @@ export function DropMenu<T extends string>({
     return acc;
   }, []);
   const hasFocusable = focusableIndexes.length > 0;
-  const firstFocusable = focusableIndexes.at(0);
-  const lastFocusable = focusableIndexes.at(-1);
+  const firstFocusable = focusableIndexes[0];
+  const lastFocusable = focusableIndexes[focusableIndexes.length - 1];
 
   const step = (from: number, delta: number): number => {
     if (firstFocusable === undefined || lastFocusable === undefined) return from;
@@ -456,7 +457,7 @@ export function DropMenu<T extends string>({
                   }
             }
             className={cn(
-              "z-50 min-w-[160px] overflow-y-auto rounded-md border border-border/70 bg-background p-1 shadow-md",
+              "app-chrome z-50 min-w-[160px] overflow-y-auto rounded-md border border-border/70 bg-background p-1 shadow-md",
               menuClassName
             )}
           >

@@ -44,7 +44,6 @@ function detectInitialPreference(): ThemePreference {
 }
 
 let current: ThemePreference = detectInitialPreference();
-const listeners = new Set<() => void>();
 
 /** Applies `preference` to the document without persisting it. The DOM side
  *  effects must stay in sync with `applyStartupAppearance` in
@@ -61,24 +60,26 @@ export function getThemePreference(): ThemePreference {
   return current;
 }
 
-/** Sets the preference, mirrors it into localStorage for the next launch's
- *  synchronous bootstrap, and notifies every active subscriber.
- *  `settingsSlice.setTheme` is the persistence path to settings.json. */
+/** Sets the preference and mirrors it into localStorage for the next launch's
+ *  synchronous bootstrap. */
 export function setThemePreference(next: ThemePreference): void {
   try {
     window.localStorage.setItem(STORAGE_KEY, next);
   } catch {
     // Best-effort; settings.json remains the source of truth.
   }
-  const changed = next !== current;
   current = next;
   applyToDocument(resolveTheme(next));
-  if (changed) listeners.forEach((listener) => listener());
 }
 
-/** Adopts a persisted preference without emitting a change (hydration path:
- *  localStorage already applied the same value before React mounted). */
+/** Adopts a persisted preference (hydration path: settings.json is the source
+ *  of truth, so mirror back to localStorage to prevent a flash on next launch). */
 export function syncThemePreference(preference: ThemePreference): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, preference);
+  } catch {
+    // Best-effort; settings.json remains the source of truth.
+  }
   if (preference === current) return;
   current = preference;
   applyToDocument(resolveTheme(preference));
@@ -93,7 +94,6 @@ export function watchSystemTheme(): () => void {
   const onChange = () => {
     if (current !== "system") return;
     applyToDocument(resolveTheme("system"));
-    listeners.forEach((listener) => listener());
   };
   media.addEventListener("change", onChange);
   return () => media.removeEventListener("change", onChange);

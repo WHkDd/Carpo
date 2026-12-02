@@ -72,7 +72,7 @@ export function matchSearchRanges(
     if (at < 0) break;
     const start = document.ranges[at]![0],
       end = document.ranges[at + needle.length - 1]![1];
-    const previous = matches.at(-1);
+    const previous = matches[matches.length - 1];
     if (previous && start < previous[1])
       previous[1] = Math.max(previous[1], end);
     else matches.push([start, end]);
@@ -181,12 +181,12 @@ function editedBlock(
   document: SearchDocument,
   range: SearchRange,
   ordinal: number,
-  needle: string,
+  needleChars: ReadonlySet<string>,
   blocks: { index: number; folded: string }[],
-  exact: boolean,
+  cumulativeEnds: number[] | null,
   occurrenceBlocks: number[],
 ): number | undefined {
-  if (exact) {
+  if (cumulativeEnds !== null && blocks.length > 0) {
     let lower = 0,
       upper = document.ranges.length;
     while (lower < upper) {
@@ -195,14 +195,16 @@ function editedBlock(
       else upper = middle;
     }
     const prefix = lower;
-    let offset = 0;
-    for (const block of blocks) {
-      offset += block.folded.length;
-      if (prefix < offset) return block.index;
+    let bLow = 0,
+      bHigh = cumulativeEnds.length;
+    while (bLow < bHigh) {
+      const mid = Math.floor((bLow + bHigh) / 2);
+      if (cumulativeEnds[mid]! <= prefix) bLow = mid + 1;
+      else bHigh = mid;
     }
+    if (bLow < blocks.length) return blocks[bLow]!.index;
   }
   const [start, end] = range;
-  const characters = new Set(needle);
   for (const width of [8, 4, 2]) {
     const before = Array.from(
       document.text.slice(Math.max(0, start - width * 2 - 2), start),
@@ -219,11 +221,17 @@ function editedBlock(
       word + after,
     ]) {
       const folded = searchDocument(context).folded;
-      if (![...folded].some((char) => !characters.has(char))) continue;
-      const matches = blocks.filter(
-        (block) => folded && block.folded.includes(folded),
-      );
-      if (matches.length === 1) return matches[0]!.index;
+      if (![...folded].some((char) => !needleChars.has(char))) continue;
+      let matchIndex: number | undefined;
+      let matchCount = 0;
+      for (const block of blocks) {
+        if (folded && block.folded.includes(folded)) {
+          matchIndex = block.index;
+          matchCount += 1;
+          if (matchCount > 1) break;
+        }
+      }
+      if (matchCount === 1) return matchIndex;
     }
   }
   if (occurrenceBlocks[ordinal] !== undefined) return occurrenceBlocks[ordinal];
@@ -237,10 +245,16 @@ function editedBlock(
         .join(""),
     ]) {
       const folded = searchDocument(context).folded;
-      const matches = blocks.filter(
-        (block) => folded && block.folded.includes(folded),
-      );
-      if (matches.length === 1) return matches[0]!.index;
+      let matchIndex: number | undefined;
+      let matchCount = 0;
+      for (const block of blocks) {
+        if (folded && block.folded.includes(folded)) {
+          matchIndex = block.index;
+          matchCount += 1;
+          if (matchCount > 1) break;
+        }
+      }
+      if (matchCount === 1) return matchIndex;
     }
   }
   return undefined;
@@ -252,21 +266,22 @@ export function searchQueueFile(
   needle: string,
 ): QueueSearchResult | null {
   if (!needle) return null;
+  const needleChars = new Set(needle);
   const result: QueueSearchResult = {
     nameRanges: matchSearchRanges(searchDocument(file.name), needle),
     newspaperRanges: matchSearchRanges(searchDocument(file.newspaper), needle),
     hits: [],
   };
-  const append = (
-    text: string,
+  const appendDocument = (
+    document: SearchDocument,
+    ranges: SearchRange[],
     target: QueueSearchTarget,
     key: string,
     title = "",
     titleRanges: SearchRange[] = [],
     resolve?: (range: SearchRange, ordinal: number) => QueueSearchTarget,
   ) => {
-    const document = searchDocument(queuePlainText(text));
-    matchSearchRanges(document, needle).forEach((range, ordinal) => {
+    ranges.forEach((range, ordinal) => {
       const excerpt = snippet(document.text, range);
       result.hits.push({
         id: `${file.id}:${key}:${range[0]}`,
@@ -279,6 +294,18 @@ export function searchQueueFile(
       });
     });
   };
+  const append = (
+    text: string,
+    target: QueueSearchTarget,
+    key: string,
+    title = "",
+    titleRanges: SearchRange[] = [],
+  ) => {
+    const document = searchDocument(queuePlainText(text));
+    const ranges = matchSearchRanges(document, needle);
+    if (ranges.length === 0) return;
+    appendDocument(document, ranges, target, key, title, titleRanges);
+  };
   for (const page of file.pages) {
     if (!page.edited && (page.hasLayout || page.blocks.length)) {
       for (const block of page.blocks)
@@ -289,14 +316,24 @@ export function searchQueueFile(
         );
     } else {
       const document = searchDocument(queuePlainText(page.text));
+      const ranges = matchSearchRanges(document, needle);
+      if (ranges.length === 0) continue;
       const blocks = page.blocks.map((block) => ({
         index: block.index,
         folded: searchDocument(block.text).folded,
       }));
       const exact =
         blocks.map((block) => block.folded).join("") === document.folded;
+      let cumulativeEnds: number[] | null = null;
       const occurrenceBlocks: number[] = [];
-      if (!exact)
+      if (exact) {
+        cumulativeEnds = [];
+        let offset = 0;
+        for (const block of blocks) {
+          offset += block.folded.length;
+          cumulativeEnds.push(offset);
+        }
+      } else {
         for (const block of blocks) {
           let cursor = 0;
           while (cursor < block.folded.length) {
@@ -306,8 +343,10 @@ export function searchQueueFile(
             cursor = at + needle.length;
           }
         }
-      append(
-        page.text,
+      }
+      appendDocument(
+        document,
+        ranges,
         { kind: "page", page: page.number },
         `page:${page.number}`,
         "",
@@ -319,9 +358,9 @@ export function searchQueueFile(
             document,
             range,
             ordinal,
-            needle,
+            needleChars,
             blocks,
-            exact,
+            cumulativeEnds,
             occurrenceBlocks,
           ),
         }),

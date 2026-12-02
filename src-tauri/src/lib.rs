@@ -8,16 +8,11 @@ mod secrets;
 
 use std::sync::Arc;
 
-use carpo_core::{error::AppError, state::AppState};
+use carpo_core::state::AppState;
 use tauri::Manager;
 use tauri_plugin_window_state::StateFlags;
 
 use crate::secrets::KeychainSecretProvider;
-
-#[tauri::command]
-async fn ping() -> Result<&'static str, AppError> {
-    Ok("pong")
-}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -62,7 +57,6 @@ pub fn run() {
 
     let app = builder
         .invoke_handler(tauri::generate_handler![
-            ping,
             agent_bridge::agent_bridge_reply,
             agent_bridge::agent_bridge_unit_images,
             agent_bridge::agent_bridge_write_export,
@@ -89,8 +83,7 @@ pub fn run() {
             commands::paddle_json::analyze_paddle_json,
             commands::paddle_json::import_paddle_json,
             commands::export::export_layout_pdf,
-            commands::export::export_reading_markdown,
-            commands::system::open_log_dir
+            commands::export::export_reading_markdown
         ])
         .setup(|app| {
             // PNGs materialized from clipboard pastes and rotations are
@@ -117,8 +110,12 @@ pub fn run() {
             let discovery = app.path().app_data_dir()?.join("agent-bridge.json");
             let _ = std::fs::remove_file(discovery);
             if let Ok(settings) = config::load(app.handle()) {
-                app.state::<agent_bridge::AgentBridge>()
-                    .set_enabled(app.handle(), settings.agent_bridge_enabled)?;
+                if let Err(err) = app
+                    .state::<agent_bridge::AgentBridge>()
+                    .set_enabled(app.handle(), settings.agent_bridge_enabled)
+                {
+                    log::warn!("agent bridge failed to start on launch: {err}");
+                }
                 for window in app.webview_windows().values() {
                     let _ = window.set_theme(commands::settings::native_theme(settings.theme));
                 }

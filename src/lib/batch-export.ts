@@ -41,7 +41,11 @@ import {
   loadRasterImage,
   exportLayoutPdf,
 } from "@/lib/tauri";
-import { encodeRegionAsJpegBase64, type CaptureRect } from "@/lib/capture";
+import {
+  encodeBitmapRegionAsJpegBase64,
+  type CaptureRect,
+  type Size,
+} from "@/lib/capture";
 import {
   DEFAULT_LAYOUT_PDF_EXPORT_OPTIONS,
   type ExportImage,
@@ -151,12 +155,15 @@ export function planResultFile(
     };
   }
   const doc = state.getDocumentState(fileId);
+  const withBlocks = new Set(
+    doc.articles.filter((a) => a.blockRefs.length > 0).map((a) => a.id),
+  );
   const selected = new Set(state.selectedArticleIds);
   const result = buildArticlePlans(
     fileId,
     doc,
     state.pageStates,
-    (id) => scope !== "selected" || selected.has(id),
+    (id) => withBlocks.has(id) && (scope !== "selected" || selected.has(id)),
   );
   return {
     ...base,
@@ -339,14 +346,30 @@ export function planOutputDocs(
       ? [{ stem: t("batch.mergedDefaultName"), entries: sorted }]
       : [];
   }
-  const tags = [...new Set(sorted.flatMap((e) => e.tags))].sort(
-    collator.compare,
-  );
+  const byTag = new Map<string, BatchEntry[]>();
+  const untagged: BatchEntry[] = [];
+  for (const entry of sorted) {
+    if (entry.tags.length === 0) {
+      untagged.push(entry);
+      continue;
+    }
+    const seenTags = new Set<string>();
+    for (const tag of entry.tags) {
+      if (seenTags.has(tag)) continue;
+      seenTags.add(tag);
+      let bucket = byTag.get(tag);
+      if (!bucket) {
+        bucket = [];
+        byTag.set(tag, bucket);
+      }
+      bucket.push(entry);
+    }
+  }
+  const tags = [...byTag.keys()].sort(collator.compare);
   const docs = tags.map((tag) => ({
     stem: tag,
-    entries: sorted.filter((e) => e.tags.includes(tag)),
+    entries: byTag.get(tag)!,
   }));
-  const untagged = sorted.filter((e) => e.tags.length === 0);
   if (untagged.length > 0)
     docs.push({ stem: t("batch.untagged"), entries: untagged });
   return docs;
@@ -623,6 +646,9 @@ async function writeOutput(
   const fs = await import("@tauri-apps/plugin-fs");
   if (typeof data === "string") await fs.writeTextFile(path, data);
   else await fs.writeFile(path, data);
+  useStore.getState().updateBatchExport((d) => {
+    (d.outputs ??= []).push(path);
+  });
 }
 
 function download(
@@ -921,10 +947,13 @@ function patchItem(index: number, patch: Partial<BatchExportItem>): void {
 const fileExists = (s: AppStore, fileId: string) =>
   s.files.some((f) => f.id === fileId);
 
-async function exportPageBlob(fileId: string, page: number): Promise<Blob> {
+async function exportPageSource(
+  fileId: string,
+  page: number,
+): Promise<{ blob: Blob; width: number; height: number }> {
   const file = useStore.getState().files.find((f) => f.id === fileId);
   if (!file) throw new Error(t("batch.removed"));
-  return (
+  const fetched =
     file.kind === "pdf"
       ? await renderPage({
           path: file.path,
@@ -932,31 +961,57 @@ async function exportPageBlob(fileId: string, page: number): Promise<Blob> {
           dpi: ACTIVE_PREVIEW_DPI,
           purpose: "preview",
         })
-      : await loadRasterImage(file.path)
-  ).blob;
+      : await loadRasterImage(file.path);
+  return { blob: fetched.blob, width: fetched.width, height: fetched.height };
 }
 
-async function exportImage(
-  blob: Blob,
+function exportBitmapImage(
+  bitmap: ImageBitmap,
+  sourceSize: Size,
   crop: CaptureRect | null,
-): Promise<ExportImage> {
-  const encoded = await encodeRegionAsJpegBase64(blob, crop, {
+): ExportImage {
+  const encoded = encodeBitmapRegionAsJpegBase64(bitmap, crop, {
     maxEdge: 2400,
     quality: 0.85,
+    sourceSize,
   });
-  const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
-  const bitmap = await createImageBitmap(
-    new Blob([bytes], { type: "image/jpeg" }),
-  );
+  const bytes = Uint8Array.from(atob(encoded.base64), (c) => c.charCodeAt(0));
+  return {
+    jpeg: Array.from(bytes),
+    width: encoded.width,
+    height: encoded.height,
+  };
+}
+
+async function exportFullPageImage(
+  fileId: string,
+  page: number,
+): Promise<ExportImage> {
+  const fetched = await exportPageSource(fileId, page);
+  const bitmap = await createImageBitmap(fetched.blob);
   try {
-    return {
-      jpeg: Array.from(bytes),
-      width: bitmap.width,
-      height: bitmap.height,
-    };
+    return exportBitmapImage(
+      bitmap,
+      { width: fetched.width, height: fetched.height },
+      null,
+    );
   } finally {
-    bitmap.close();
+    bitmap.close?.();
   }
+}
+
+/** Matches Rust `layout_pdf::classify` image-block rules without false-matching
+ *  `header_image`, `footer_image`, or `figure_title`. */
+function isPdfImageBlockLabel(label: string): boolean {
+  const norm = label.trim().toLowerCase();
+  if (
+    norm === "header_image" ||
+    norm === "footer_image" ||
+    norm === "figure_title"
+  ) {
+    return false;
+  }
+  return norm.includes("image") || norm === "figure";
 }
 
 /** Each marked box keeps its reading order; crops from distant columns are never unioned. */
@@ -964,35 +1019,48 @@ async function attachSourceImages(
   plan: BatchFilePlan,
   content: FileExportContent,
 ): Promise<void> {
-  const blobs = new Map<number, Blob>();
-  for (const unit of content.units) {
-    const blocks = unit.articleId
-      ? plan.articles.find((a) => a.id === unit.articleId)?.blocks
-      : undefined;
-    const crops = blocks
-      ? [...blocks]
-          .sort((a, b) => a.order - b.order)
-          .map((b) => ({
-            page: b.page,
-            rect: {
-              x: Math.min(b.rect.x, b.rect.x + b.rect.width),
-              y: Math.min(b.rect.y, b.rect.y + b.rect.height),
-              width: Math.abs(b.rect.width),
-              height: Math.abs(b.rect.height),
-            },
-          }))
-      : unit.page
-        ? [{ page: unit.page, rect: null }]
-        : [];
-    if (!crops.length) throw new Error(t("export.sourceMissing"));
-    unit.images = [];
-    for (const crop of crops) {
-      let blob = blobs.get(crop.page);
-      if (!blob) {
-        blob = await exportPageBlob(plan.fileId, crop.page);
-        blobs.set(crop.page, blob);
+  const pages = new Map<number, { bitmap: ImageBitmap; sourceSize: Size }>();
+  try {
+    for (const unit of content.units) {
+      const blocks = unit.articleId
+        ? plan.articles.find((a) => a.id === unit.articleId)?.blocks
+        : undefined;
+      const crops = blocks
+        ? [...blocks]
+            .sort((a, b) => a.order - b.order)
+            .map((b) => ({
+              page: b.page,
+              rect: {
+                x: Math.min(b.rect.x, b.rect.x + b.rect.width),
+                y: Math.min(b.rect.y, b.rect.y + b.rect.height),
+                width: Math.abs(b.rect.width),
+                height: Math.abs(b.rect.height),
+              },
+            }))
+        : unit.page
+          ? [{ page: unit.page, rect: null }]
+          : [];
+      if (!crops.length) throw new Error(t("export.sourceMissing"));
+      unit.images = [];
+      for (const crop of crops) {
+        let entry = pages.get(crop.page);
+        if (!entry) {
+          const fetched = await exportPageSource(plan.fileId, crop.page);
+          const bitmap = await createImageBitmap(fetched.blob);
+          entry = {
+            bitmap,
+            sourceSize: { width: fetched.width, height: fetched.height },
+          };
+          pages.set(crop.page, entry);
+        }
+        unit.images.push(
+          exportBitmapImage(entry.bitmap, entry.sourceSize, crop.rect),
+        );
       }
-      unit.images.push(await exportImage(blob, crop.rect));
+    }
+  } finally {
+    for (const entry of pages.values()) {
+      entry.bitmap.close?.();
     }
   }
 }
@@ -1054,11 +1122,11 @@ async function pdfPart(
               : [],
           };
     part.document.pages.push(page);
-    if (withSource || page.blocks.some((b) => /image|figure/.test(b.label))) {
+    if (withSource || page.blocks.some((b) => isPdfImageBlockLabel(b.label))) {
       try {
-        part.sourceImages[index] = await exportImage(
-          await exportPageBlob(plan.fileId, index),
-          null,
+        part.sourceImages[index] = await exportFullPageImage(
+          plan.fileId,
+          index,
         );
       } catch (error) {
         if (withSource) throw error;
@@ -1124,9 +1192,10 @@ async function runBatch(
       continue;
     }
 
-    // Never run alongside a foreground job on the same file: wait it out.
-    await waitUntil((s) => {
-      if (isCancelling(s) || !fileExists(s, plan.fileId)) return true;
+    // Never run alongside a foreground job on the same file: wait it out,
+    // looping in case another foreground claim lands between resolution and
+    // our next microtask.
+    const fgBusyForFile = (s: AppStore): boolean => {
       const job = s.activeJob;
       const fgRunning =
         !!job &&
@@ -1134,8 +1203,18 @@ async function runBatch(
         (job.status === "running" || job.status === "cancelling");
       const fgStarting =
         s.jobStartClaim !== null && s.jobStartClaimFileId === plan.fileId;
-      return !fgRunning && !fgStarting;
-    });
+      return fgRunning || fgStarting;
+    };
+    while (
+      !isCancelling(useStore.getState()) &&
+      fileExists(useStore.getState(), plan.fileId) &&
+      fgBusyForFile(useStore.getState())
+    ) {
+      await waitUntil(
+        (s) =>
+          isCancelling(s) || !fileExists(s, plan.fileId) || !fgBusyForFile(s),
+      );
+    }
     if (isCancelling(useStore.getState())) break;
     if (!fileExists(useStore.getState(), plan.fileId)) {
       patchItem(index, { status: "skipped", error: t("batch.removed") });
@@ -1172,8 +1251,7 @@ async function runBatch(
         if (!part.document.pages.length && !part.articles.length)
           throw new Error(t("batch.noText"));
         if (isCancelling(useStore.getState())) break;
-        pdfParts.set(plan.fileId, part);
-        if (layout === "separate")
+        if (layout === "separate") {
           await writePdf(
             [part],
             await uniqueTargetPath(
@@ -1183,7 +1261,13 @@ async function runBatch(
               usedNames,
             ),
           );
-        patchItem(index, { status: "done" });
+        } else {
+          pdfParts.set(plan.fileId, part);
+        }
+        patchItem(index, {
+          status: "done",
+          failedUnits: content.failedUnits,
+        });
       } catch (error) {
         patchItem(index, { status: "failed", error: appErrorMessage(error) });
       }

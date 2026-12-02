@@ -16,9 +16,8 @@ import {
   type OcrProfile as IpcOcrProfile,
   type Provider,
   type SecretKey,
-  type Theme,
 } from "@/lib/ipc-types";
-import { setThemePreference, syncThemePreference } from "@/lib/theme";
+import { syncThemePreference } from "@/lib/theme";
 
 /** What we know about whether a credential exists — *not* the credential.
  *  A missing key means "never checked": the UI must stay silent rather than
@@ -101,9 +100,6 @@ export interface SettingsSlice {
   /** Source-of-truth settings, hydrated from `tauri-plugin-store` on app start.
    *  The settings dialog edits a local draft and writes back via `setSettings`. */
   settings: NonSecretSettings;
-  /** True after the first `hydrate()` succeeds — gates UI that needs real
-   *  values rather than the defaults. */
-  settingsLoaded: boolean;
   setSettings: (next: NonSecretSettings) => void;
   setProvider: (provider: Provider) => void;
   setOcrProfile: (profile: OcrProfile) => void;
@@ -111,25 +107,11 @@ export interface SettingsSlice {
    *  the whole app re-renders, and the value rides along in the settings so
    *  the backend can localize job progress and error messages too. */
   setLanguage: (language: Language) => void;
-  /** Persists the UI theme. Applies to the document immediately (with an
-   *  immediate repaint — no restart, no flash) and rides along in settings
-   *  so the backend can match the native shell to the WebView. */
-  setTheme: (theme: Theme) => void;
-  /** Mirror of `settings.ocr_profile` kept as a top-level key so the
-   *  M4-era `ProfileToggle` selector (`s.ocrProfile`) still works after
-   *  the slice grew. New code should read `s.settings.ocr_profile`. */
-  ocrProfile: OcrProfile;
   /** Populated only by code that had a reason to touch the Keychain anyway
    *  (the settings dialog opening, a save, a delete). Read-only decoration
    *  for the rest of the UI — never a trigger to go query the Keychain. */
   credentialPresence: CredentialPresence;
   mergeCredentialPresence: (entries: CredentialPresence) => void;
-  /** Bumped every time a secret is written or deleted. A boolean presence
-   *  cannot express "key A replaced with key B" (true → true), so caches
-   *  keyed on credential state subscribe to this number instead — see the
-   *  proofread model list in `OcrTextPanel`. */
-  credentialRevision: number;
-  bumpCredentialRevision: () => void;
 }
 
 export const createSettingsSlice: StateCreator<
@@ -145,14 +127,7 @@ export const createSettingsSlice: StateCreator<
   SettingsSlice
 > = (set) => ({
   settings: DEFAULT_SETTINGS,
-  settingsLoaded: false,
-  ocrProfile: DEFAULT_SETTINGS.ocr_profile,
   credentialPresence: {},
-  credentialRevision: 0,
-  bumpCredentialRevision: () =>
-    set((state) => {
-      state.credentialRevision += 1;
-    }),
   mergeCredentialPresence: (entries) =>
     set((state) => {
       Object.assign(state.credentialPresence, entries);
@@ -164,15 +139,12 @@ export const createSettingsSlice: StateCreator<
       // any non-secret field — draft stays === committed, and without this
       // spread immer would no-op the assignment).
       state.settings = { ...next };
-      state.settingsLoaded = true;
-      state.ocrProfile = next.ocr_profile;
       // Hydration and the settings dialog both land here, so this is the one
       // place that has to keep the message catalog in step with the store.
       if (next.language) applyLanguage(next.language);
-      // Adopt the persisted theme if it differs from the localStorage mirror
-      // (e.g. changed on another machine or hand-edited). No-op in the common
-      // case where startup already applied the same value.
-      if (next.theme) syncThemePreference(next.theme);
+      // Adopt the persisted theme (treating null as "system") and mirror it
+      // into localStorage so startup matches settings.json on the next launch.
+      syncThemePreference(next.theme ?? "system");
     }),
   setProvider: (provider) => {
     let next: NonSecretSettings | null = null;
@@ -186,7 +158,6 @@ export const createSettingsSlice: StateCreator<
     let next: NonSecretSettings | null = null;
     set((state) => {
       state.settings.ocr_profile = profile;
-      state.ocrProfile = profile;
       next = current(state.settings);
     });
     if (next) void persistSettings(next);
@@ -198,16 +169,6 @@ export const createSettingsSlice: StateCreator<
       next = current(state.settings);
     });
     applyLanguage(language);
-    if (next) void persistSettings(next);
-  },
-  setTheme: (theme) => {
-    let next: NonSecretSettings | null = null;
-    set((state) => {
-      state.settings.theme = theme;
-      next = current(state.settings);
-    });
-    // Document first so the visual change is instant, then the async persist.
-    setThemePreference(theme);
     if (next) void persistSettings(next);
   },
 });

@@ -1,5 +1,4 @@
 import type { Config } from "tailwindcss";
-import animate from "tailwindcss-animate";
 
 export default {
   // Class strategy: the startup script applies `.dark` from the persisted
@@ -89,5 +88,5 @@ export default {
       },
     },
   },
-  plugins: [animate],
+  plugins: [],
 } satisfies Config;

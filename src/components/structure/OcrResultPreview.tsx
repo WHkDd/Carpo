@@ -1,5 +1,8 @@
-import { memo, useEffect, useState } from "react";
-import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import ReactMarkdown, {
+  defaultUrlTransform,
+  type Components,
+} from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
@@ -9,7 +12,7 @@ import {
   scaleLayoutBBox,
   type LayoutPage,
 } from "@/lib/layout-document";
-import { encodeRegionAsJpegBase64 } from "@/lib/capture";
+import { encodeBitmapRegionAsJpegBase64 } from "@/lib/capture";
 
 interface MarkdownNode {
   type: string;
@@ -193,11 +196,18 @@ function paddleMarkup() {
           }
         }
         if (child.type === "html") {
+          const rawHtml = child.value ?? "";
+          // Table fragments such as orphan <tr>/<td> need a <table> parsing
+          // context or HTML5's parser strips the table tags before we walk them.
+          const wrappedHtml = /^\s*<(?:td|th)\b/i.test(rawHtml)
+            ? `<table><tbody><tr>${rawHtml}</tr></tbody></table>`
+            : /^\s*<(?:tr|thead|tbody|tfoot|colgroup|col)\b/i.test(rawHtml)
+              ? `<table>${rawHtml}</table>`
+              : rawHtml;
           const parsed = new DOMParser().parseFromString(
-            child.value ?? "",
+            wrappedHtml,
             "text/html",
           );
-          // Table fragments such as <tr> need a table parsing context.
           const html = Array.from(parsed.body.childNodes).flatMap(
             supportedHtml,
           );
@@ -220,6 +230,9 @@ function paddleMarkup() {
 function PreviewImage({ source, alt }: { source?: string; alt?: string }) {
   const t = useT();
   const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [source]);
   if (!source || failed)
     return (
       <span
@@ -241,10 +254,31 @@ function PreviewImage({ source, alt }: { source?: string; alt?: string }) {
   );
 }
 
+const REMARK_PLUGINS = [remarkGfm, remarkMath, paddleMarkup];
+const REHYPE_PLUGINS: [typeof rehypeKatex, { strict: boolean; trust: boolean }][] = [
+  [rehypeKatex, { strict: true, trust: false }],
+];
+const DISALLOWED_ELEMENTS = [
+  "script",
+  "iframe",
+  "object",
+  "embed",
+  "form",
+  "input",
+  "button",
+];
+const MARKDOWN_COMPONENTS: Components = {
+  img: ({ src, alt }) => (
+    <PreviewImage source={safeImageSource(src)} alt={alt} />
+  ),
+};
+
+const EMPTY_IMAGES: Record<string, string> = {};
+
 /** Paddle's limited HTML is rendered alongside ordinary Markdown and math. */
 export const OcrResultPreview = memo(function OcrResultPreview({
   text,
-  imageSources = {},
+  imageSources = EMPTY_IMAGES,
   layout,
   source,
 }: {
@@ -265,20 +299,27 @@ export const OcrResultPreview = memo(function OcrResultPreview({
     let cancelled = false;
     const capture = async () => {
       const response = await fetch(source.objectUrl);
-      if (!response.ok) return;
+      if (!response.ok || cancelled) return;
       const blob = await response.blob();
+      if (cancelled) return;
+      const bitmap = await createImageBitmap(blob);
       const images: Record<string, string> = {};
-      for (const block of blocks) {
-        if (cancelled) return;
-        try {
-          const encoded = await encodeRegionAsJpegBase64(
-            blob,
-            scaleLayoutBBox(block.bbox, mapping),
-          );
-          images[block.imageRef!] = `data:image/jpeg;base64,${encoded}`;
-        } catch {
-          /* A missing crop keeps the explicit placeholder. */
+      try {
+        for (const block of blocks) {
+          if (cancelled) return;
+          try {
+            const encoded = encodeBitmapRegionAsJpegBase64(
+              bitmap,
+              scaleLayoutBBox(block.bbox, mapping),
+              { sourceSize: { width: source.width, height: source.height } },
+            );
+            images[block.imageRef!] = `data:image/jpeg;base64,${encoded.base64}`;
+          } catch {
+            /* A missing crop keeps the explicit placeholder. */
+          }
         }
+      } finally {
+        bitmap.close?.();
       }
       if (!cancelled) setCrops({ layout, url: source.objectUrl, images });
     };
@@ -289,34 +330,27 @@ export const OcrResultPreview = memo(function OcrResultPreview({
       cancelled = true;
     };
   }, [layout, source]);
-  const localImages =
-    crops.layout === layout && crops.url === source?.objectUrl
-      ? crops.images
-      : {};
+  const localImages = useMemo(
+    () =>
+      crops.layout === layout && crops.url === source?.objectUrl
+        ? crops.images
+        : EMPTY_IMAGES,
+    [crops, layout, source?.objectUrl],
+  );
+  const urlTransform = useCallback(
+    (url: string, key: string) =>
+      key === "src"
+        ? (safeImageSource(localImages[url] ?? imageSources[url] ?? url) ?? "")
+        : defaultUrlTransform(url),
+    [localImages, imageSources],
+  );
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm, remarkMath, paddleMarkup]}
-      rehypePlugins={[[rehypeKatex, { strict: true, trust: false }]]}
-      urlTransform={(url, key) =>
-        key === "src"
-          ? (safeImageSource(localImages[url] ?? imageSources[url] ?? url) ??
-            "")
-          : defaultUrlTransform(url)
-      }
-      components={{
-        img: ({ src, alt }) => (
-          <PreviewImage key={src} source={safeImageSource(src)} alt={alt} />
-        ),
-      }}
-      disallowedElements={[
-        "script",
-        "iframe",
-        "object",
-        "embed",
-        "form",
-        "input",
-        "button",
-      ]}
+      remarkPlugins={REMARK_PLUGINS}
+      rehypePlugins={REHYPE_PLUGINS}
+      urlTransform={urlTransform}
+      components={MARKDOWN_COMPONENTS}
+      disallowedElements={DISALLOWED_ELEMENTS}
       unwrapDisallowed
     >
       {text}

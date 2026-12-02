@@ -510,6 +510,9 @@ function AppShellInner() {
         source.addEventListener("open", () => {
           void reconcile();
         });
+        source.addEventListener("lagged", () => {
+          void reconcile();
+        });
         source.addEventListener("progress", (event) => {
           handleProgress(
             JSON.parse((event as MessageEvent).data) as JobProgress,
@@ -564,6 +567,10 @@ function AppShellInner() {
       // queue and article lists use ←/→ to reach a row's commands, and this
       // handler binds the same keys to page turns.
       if (e.defaultPrevented) return;
+      // Never fire global canvas/file shortcuts behind an open modal dialog.
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+        return;
+      }
 
       const meta = e.metaKey || e.ctrlKey;
       if (meta && e.shiftKey && e.key.toLowerCase() === "s") {

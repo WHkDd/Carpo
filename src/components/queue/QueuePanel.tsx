@@ -194,6 +194,8 @@ function QueueContextMenu({
   );
 }
 
+const EMPTY_RECORD: Record<string, never> = {};
+
 export function QueuePanel({
   onOpenFiles,
   onImportPaddleJson,
@@ -203,16 +205,26 @@ export function QueuePanel({
   const t = useT();
   const files = useStore((s) => s.files);
   const documents = useStore((s) => s.documentStates);
-  const recognized = useStore((s) => s.recognizedPages);
-  const pageTexts = useStore((s) => s.pageOcrTexts);
-  const articleTexts = useStore((s) => s.articleOcrTexts);
+  const query = useStore((s) => s.queueSearchText);
+  const needle = useMemo(() => searchDocument(query).folded, [query]);
+  const searching = !!needle;
+  // OCR text maps are only read when an active search query is present; avoid
+  // re-rendering the entire queue panel on every background OCR tick otherwise.
+  const recognized = useStore((s) =>
+    searching ? s.recognizedPages : EMPTY_RECORD,
+  );
+  const pageTexts = useStore((s) =>
+    searching ? s.pageOcrTexts : EMPTY_RECORD,
+  );
+  const articleTexts = useStore((s) =>
+    searching ? s.articleOcrTexts : EMPTY_RECORD,
+  );
   const currentFileId = useStore((s) => s.currentFileId);
   const selectedIds = useStore((s) => s.selectedQueueFileIds);
   const manualOrder = useStore((s) => s.manualQueueFileIds);
   const sortField = useStore((s) => s.queueSortField);
   const ascending = useStore((s) => s.queueSortAscending);
   const groupMode = useStore((s) => s.queueGroupMode);
-  const query = useStore((s) => s.queueSearchText);
   const setView = useStore((s) => s.setQueueView);
   const setCurrent = useStore((s) => s.setCurrent);
   const selectFile = useStore((s) => s.selectQueueFile);
@@ -257,23 +269,31 @@ export function QueuePanel({
   const focusSearch = useRef(false);
   const dragIds = useRef<string[]>([]);
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
-  const needle = useMemo(() => searchDocument(query).folded, [query]);
-  const searching = !!needle;
-  const fileNamesKey = JSON.stringify(
-    files.map(({ id, name }) => ({ id, name })),
-  );
+  const prevFileNamesRef = useRef<Array<{ id: string; name: string }>>([]);
+  const fileNames = useMemo(() => {
+    const prev = prevFileNamesRef.current;
+    if (
+      prev.length === files.length &&
+      files.every((f, i) => prev[i]!.id === f.id && prev[i]!.name === f.name)
+    ) {
+      return prev;
+    }
+    const next = files.map(({ id, name }) => ({ id, name }));
+    prevFileNamesRef.current = next;
+    return next;
+  }, [files]);
   const input = useMemo(
     () =>
       searching
         ? queueSearchInput(
-            JSON.parse(fileNamesKey),
+            fileNames,
             documents,
             recognized,
             pageTexts,
             articleTexts,
           )
         : [],
-    [fileNamesKey, documents, recognized, pageTexts, articleTexts, searching],
+    [fileNames, documents, recognized, pageTexts, articleTexts, searching],
   );
   const searchPending =
     searching &&
@@ -316,33 +336,45 @@ export function QueuePanel({
       searching ? sorted.filter((file) => searchResults[file.id]) : sorted,
     [sorted, searching, searchResults],
   );
-  const sections = groupQueueFiles(filtered, documents, groupMode);
-  const primaryRows = new Map<string, string>();
-  for (const section of sections) {
-    if (collapsedGroups.has(section.id)) continue;
-    for (const file of section.files)
-      if (!primaryRows.has(file.id))
-        primaryRows.set(file.id, `${section.id}:${file.id}`);
-  }
-  const visibleIdsKey = JSON.stringify([...primaryRows.keys()]);
-  const visibleIds: string[] = useMemo(
-    () => JSON.parse(visibleIdsKey),
-    [visibleIdsKey],
+  const sections = useMemo(
+    () => groupQueueFiles(filtered, documents, groupMode),
+    [filtered, documents, groupMode],
   );
+  const prevVisibleIdsRef = useRef<string[]>([]);
+  const { primaryRows, visibleIds, visibleIndexById } = useMemo(() => {
+    const rows = new Map<string, string>();
+    for (const section of sections) {
+      if (collapsedGroups.has(section.id)) continue;
+      for (const file of section.files) {
+        if (!rows.has(file.id)) rows.set(file.id, `${section.id}:${file.id}`);
+      }
+    }
+    const keys = [...rows.keys()];
+    const prev = prevVisibleIdsRef.current;
+    const stableIds =
+      prev.length === keys.length && keys.every((id, i) => prev[i] === id)
+        ? prev
+        : (prevVisibleIdsRef.current = keys);
+    const indexById = new Map<string, number>();
+    stableIds.forEach((id, i) => indexById.set(id, i));
+    return { primaryRows: rows, visibleIds: stableIds, visibleIndexById: indexById };
+  }, [sections, collapsedGroups]);
   const selected = useMemo(() => new Set(selectedIds), [selectedIds]);
   const selectableIds = useMemo(
     () => filtered.filter((file) => !file.loadError).map((file) => file.id),
     [filtered],
   );
+  const selectableSet = useMemo(() => new Set(selectableIds), [selectableIds]);
+  const checkedSet = useMemo(() => new Set(checkedIds), [checkedIds]);
   const batchFileIds = useMemo(
-    () => selectableIds.filter((id) => checkedIds.includes(id)),
-    [selectableIds, checkedIds],
+    () => selectableIds.filter((id) => checkedSet.has(id)),
+    [selectableIds, checkedSet],
   );
   const allChecked =
     selectableIds.length > 0 && batchFileIds.length === selectableIds.length;
   const canReorder =
     sortField === "manual" && groupMode === "none" && !searching && !selecting;
-  const activeIndex = visibleIds.indexOf(currentFileId ?? "");
+  const activeIndex = currentFileId ? (visibleIndexById.get(currentFileId) ?? -1) : -1;
   const tabbableIndex = activeIndex >= 0 ? activeIndex : 0;
 
   // A settled filter trims selection. Never trim against an unfinished search.
@@ -383,17 +415,17 @@ export function QueuePanel({
 
   const toggleChecked = useCallback(
     (id: string) => {
-      if (!selectableIds.includes(id)) return;
+      if (!selectableSet.has(id)) return;
       setCheckedIds((prev) =>
         prev.includes(id) ? prev.filter((key) => key !== id) : [...prev, id],
       );
     },
-    [selectableIds],
+    [selectableSet],
   );
   const enterSelecting = () => {
     setCheckedIds(
       selectedIds.length > 1
-        ? selectedIds.filter((id) => selectableIds.includes(id))
+        ? selectedIds.filter((id) => selectableSet.has(id))
         : [],
     );
     setSelecting(true);
@@ -413,17 +445,20 @@ export function QueuePanel({
     setActionFileIds(ids);
     setBatchDialogMode("export");
   }, []);
-  const chooseFile = (id: string, event: React.MouseEvent<HTMLDivElement>) => {
-    setActiveHit(null);
-    if (selecting) setCurrent(id);
-    else
-      selectFile(
-        id,
-        visibleIds,
-        event.metaKey || event.ctrlKey,
-        event.shiftKey,
-      );
-  };
+  const chooseFile = useCallback(
+    (id: string, event: React.MouseEvent<HTMLDivElement>) => {
+      setActiveHit(null);
+      if (selecting) setCurrent(id);
+      else
+        selectFile(
+          id,
+          visibleIds,
+          event.metaKey || event.ctrlKey,
+          event.shiftKey,
+        );
+    },
+    [selecting, setCurrent, selectFile, visibleIds],
+  );
   const requestRemoval = useCallback(
     async (ids: string[]) => {
       const unique = [...new Set(ids)].filter((id) =>
@@ -458,7 +493,7 @@ export function QueuePanel({
       selected.has(file.id) ? [index] : [],
     );
     if (!positions.length) return;
-    const edge = delta < 0 ? positions[0]! : positions.at(-1)!;
+    const edge = delta < 0 ? positions[0]! : positions[positions.length - 1]!;
     const target = sorted[edge + delta];
     if (target) moveFiles(selectedIds, target.id, delta > 0);
   };
@@ -638,7 +673,7 @@ export function QueuePanel({
     compact = false,
   ) => {
     const result = searchResults[entry.id];
-    const index = visibleIds.indexOf(entry.id);
+    const index = visibleIndexById.get(entry.id) ?? -1;
     const common = {
       entry,
       active: selected.has(entry.id),

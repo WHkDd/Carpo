@@ -171,7 +171,7 @@ pub fn analyze_path(path: &Path) -> AppResult<PaddleJsonImport> {
 }
 
 pub fn analyze_value(root: serde_json::Value) -> AppResult<PaddleJsonImport> {
-    let pages_raw = extract_pages_array(&root)?;
+    let pages_raw = extract_pages(&root)?;
     let model_settings = extract_model_settings(&root, &pages_raw);
     let markdown_ignore_labels = extract_ignore_labels(&model_settings);
     // The serving envelope's `dataInfo` lives next to `layoutParsingResults`,
@@ -192,9 +192,9 @@ pub fn analyze_value(root: serde_json::Value) -> AppResult<PaddleJsonImport> {
     let mut any_output_images = false;
     let mut missing_dim_pages: Vec<u32> = Vec::new();
 
-    for (idx, page_value) in pages_raw.iter().enumerate() {
+    for (idx, page_source) in pages_raw.iter().enumerate() {
         let page_index = (idx + 1) as u32;
-        let mut parsed = parse_page(page_index, page_value, root_data_info.as_ref());
+        let mut parsed = parse_page(page_index, *page_source, root_data_info);
 
         block_count += parsed.blocks.len() as u32;
         for block in &parsed.blocks {
@@ -348,8 +348,10 @@ fn resolve_document_dimensions(parsed: Vec<ParsedPage>) -> Vec<LayoutPage> {
         }
     };
 
-    let mut long_side = 0.0_f64;
-    let mut short_side = 0.0_f64;
+    let mut measured_long = 0.0_f64;
+    let mut measured_short = 0.0_f64;
+    let mut inferred_long = 0.0_f64;
+    let mut inferred_short = 0.0_f64;
     for page in &parsed {
         let (long, short) = if page.width >= page.height {
             (page.width, page.height)
@@ -359,13 +361,18 @@ fn resolve_document_dimensions(parsed: Vec<ParsedPage>) -> Vec<LayoutPage> {
         if page.had_explicit_dimensions {
             // A measured page pins the render scale exactly: no padding, and
             // it outranks any content extent from the same document.
-            long_side = long_side.max(long);
-            short_side = short_side.max(short);
+            measured_long = measured_long.max(long);
+            measured_short = measured_short.max(short);
             continue;
         }
-        long_side = long_side.max(pad(long));
-        short_side = short_side.max(pad(short));
+        inferred_long = inferred_long.max(pad(long));
+        inferred_short = inferred_short.max(pad(short));
     }
+    let (long_side, short_side) = if measured_long > 0.0 && measured_short > 0.0 {
+        (measured_long, measured_short)
+    } else {
+        (inferred_long, inferred_short)
+    };
 
     parsed
         .into_iter()
@@ -406,12 +413,13 @@ fn missing_dimensions_warning(missing_dim_pages: &[u32]) -> Option<String> {
     if missing_dim_pages.is_empty() {
         return None;
     }
+    let sep = crate::tr!("、", ", ");
     let preview = missing_dim_pages
         .iter()
         .take(5)
         .map(|p| p.to_string())
         .collect::<Vec<_>>()
-        .join("、");
+        .join(sep);
     let suffix = if missing_dim_pages.len() > 5 {
         "…"
     } else {
@@ -443,22 +451,65 @@ fn parse_jsonl_bytes(bytes: &[u8]) -> Result<Vec<serde_json::Value>, String> {
     Ok(out)
 }
 
-fn extract_pages_array(root: &serde_json::Value) -> AppResult<Vec<serde_json::Value>> {
+#[derive(Clone, Copy)]
+struct PageSource<'a> {
+    value: &'a serde_json::Value,
+    /// Row-level `dataInfo` carried on an enclosing JSONL row envelope
+    /// (`{ "result": { "layoutParsingResults": [...], "dataInfo": ... } }`),
+    /// paired with the page's local index inside that row's results array.
+    row_data_info: Option<(&'a serde_json::Value, usize)>,
+}
+
+fn push_array_pages<'a>(arr: &'a [serde_json::Value], out: &mut Vec<PageSource<'a>>) {
+    for item in arr {
+        if let Some(results) = layout_results_array(item) {
+            if array_looks_like_pages(results) {
+                let row_info = extract_data_info(item);
+                for (local_idx, page) in results.iter().enumerate() {
+                    out.push(PageSource {
+                        value: page,
+                        row_data_info: row_info.map(|info| (info, local_idx)),
+                    });
+                }
+                continue;
+            }
+        }
+        out.push(PageSource {
+            value: item,
+            row_data_info: None,
+        });
+    }
+}
+
+fn extract_pages<'a>(root: &'a serde_json::Value) -> AppResult<Vec<PageSource<'a>>> {
     if let Some(arr) = root.as_array() {
-        return Ok(arr.clone());
+        let mut out = Vec::with_capacity(arr.len());
+        push_array_pages(arr, &mut out);
+        return Ok(out);
     }
     if let Some(obj) = root.as_object() {
         for key in ["pages", "results"] {
             if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
-                return Ok(arr.clone());
+                let mut out = Vec::with_capacity(arr.len());
+                push_array_pages(arr, &mut out);
+                return Ok(out);
             }
         }
         for key in ["layoutParsingResults", "layout_parsing_results"] {
             if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
                 if array_looks_like_pages(arr) {
-                    return Ok(arr.clone());
+                    return Ok(arr
+                        .iter()
+                        .map(|value| PageSource {
+                            value,
+                            row_data_info: None,
+                        })
+                        .collect());
                 }
-                return Ok(vec![serde_json::Value::Object(obj.clone())]);
+                return Ok(vec![PageSource {
+                    value: root,
+                    row_data_info: None,
+                }]);
             }
         }
         // `{ "result": { "layoutParsingResults": [...] } }` shape produced
@@ -466,22 +517,36 @@ fn extract_pages_array(root: &serde_json::Value) -> AppResult<Vec<serde_json::Va
         if let Some(inner) = obj.get("result").and_then(|v| v.as_object()) {
             for key in ["pages", "results"] {
                 if let Some(arr) = inner.get(key).and_then(|v| v.as_array()) {
-                    return Ok(arr.clone());
+                    let mut out = Vec::with_capacity(arr.len());
+                    push_array_pages(arr, &mut out);
+                    return Ok(out);
                 }
             }
             for key in ["layoutParsingResults", "layout_parsing_results"] {
                 if let Some(arr) = inner.get(key).and_then(|v| v.as_array()) {
                     if array_looks_like_pages(arr) {
-                        return Ok(arr.clone());
+                        return Ok(arr
+                            .iter()
+                            .map(|value| PageSource {
+                                value,
+                                row_data_info: None,
+                            })
+                            .collect());
                     }
-                    return Ok(vec![serde_json::Value::Object(obj.clone())]);
+                    return Ok(vec![PageSource {
+                        value: root,
+                        row_data_info: None,
+                    }]);
                 }
             }
         }
         // Fall back to treating the object itself as a single page so a
         // user accidentally exporting one page still sees something useful.
-        if value_looks_like_page(root) || layout_results_array(root).is_some() {
-            return Ok(vec![serde_json::Value::Object(obj.clone())]);
+        if value_looks_like_page(root) {
+            return Ok(vec![PageSource {
+                value: root,
+                row_data_info: None,
+            }]);
         }
     }
     Err(AppError::Internal(
@@ -561,7 +626,7 @@ fn layout_markdown_images_present(results: &[serde_json::Value]) -> bool {
 
 fn extract_model_settings(
     root: &serde_json::Value,
-    pages: &[serde_json::Value],
+    pages: &[PageSource<'_>],
 ) -> serde_json::Value {
     let keys = ["modelSettings", "model_settings"];
     if let Some(obj) = root.as_object() {
@@ -583,7 +648,7 @@ fn extract_model_settings(
         }
     }
     for page in pages {
-        if let Some(page_obj) = page.as_object() {
+        if let Some(page_obj) = page.value.as_object() {
             for key in keys {
                 if let Some(value) = page_obj.get(key) {
                     if !value.is_null() {
@@ -641,29 +706,30 @@ struct ParsedPage {
 
 fn parse_page(
     page_index: u32,
-    value: &serde_json::Value,
+    source: PageSource<'_>,
     root_data_info: Option<&serde_json::Value>,
 ) -> ParsedPage {
     let idx = (page_index as usize).saturating_sub(1);
+    let value = source.value;
+    let null = serde_json::Value::Null;
     let pruned = value
         .get("prunedResult")
         .or_else(|| value.get("pruned_result"))
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
+        .unwrap_or(&null);
 
     let explicit_parsing_list = pruned
         .get("parsing_res_list")
         .or_else(|| value.get("parsing_res_list"))
         .and_then(|v| v.as_array())
-        .cloned();
-    let layout_results = layout_results_array(value).cloned();
+        .map(Vec::as_slice);
+    let layout_results = layout_results_array(value).map(Vec::as_slice);
     let had_parsing_list = explicit_parsing_list.is_some();
 
     let mut blocks: Vec<LayoutBlock> = Vec::new();
     let mut had_block_bbox = false;
     let mut had_block_order = false;
     let mut had_polygon = false;
-    if let Some(list) = explicit_parsing_list.as_ref().or(layout_results.as_ref()) {
+    if let Some(list) = explicit_parsing_list.or(layout_results) {
         for raw_block in list {
             let Some(block) = parse_block(raw_block) else {
                 continue;
@@ -690,13 +756,12 @@ fn parse_page(
     let markdown_obj = pruned
         .get("markdown")
         .or_else(|| value.get("markdown"))
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
+        .unwrap_or(&null);
     let markdown_text = markdown_obj
         .get("text")
         .and_then(|v| v.as_str())
         .map(String::from);
-    let layout_markdown_text = layout_markdown_text(layout_results.as_deref());
+    let layout_markdown_text = layout_markdown_text(layout_results);
     let had_markdown_text = markdown_text.as_ref().is_some_and(|s| !s.is_empty())
         || layout_markdown_text.as_ref().is_some_and(|s| !s.is_empty());
     let had_markdown_images = markdown_obj
@@ -707,9 +772,7 @@ fn parse_page(
             _ => false,
         })
         .unwrap_or(false)
-        || layout_results
-            .as_deref()
-            .is_some_and(layout_markdown_images_present);
+        || layout_results.is_some_and(layout_markdown_images_present);
 
     let had_output_images = value
         .get("outputImages")
@@ -723,20 +786,25 @@ fn parse_page(
 
     // Page dimensions, measured sources only:
     // 1. Explicit page-size fields (`page_size` / `pageSize` / …).
-    // 2. `dataInfo` from the serving envelope (per row, then the root): its
-    //    `pages[].width/height` are the pixel size of the page image the
-    //    server itself rendered from the PDF, i.e. the exact coordinate
-    //    space of every `block_bbox`.
+    // 2. `dataInfo` from the serving envelope (enclosing JSONL row, page value,
+    //    then the root): its `pages[].width/height` are the pixel size of the
+    //    page image the server itself rendered from the PDF, i.e. the exact
+    //    coordinate space of every `block_bbox`.
     //
     // Neither present means this page's size is simply not in the file. The
     // raw bbox extent goes out as a *placeholder* that `analyze_value`
     // replaces with a document-level figure once every page has been read —
     // see [`resolve_document_dimensions`]. The `inputImage` / `outputImages`
     // echoes are not consulted; the module docs explain why they cannot be.
-    let (width, height, had_explicit_dimensions) = extract_dimensions(&pruned, value)
+    let (width, height, had_explicit_dimensions) = extract_dimensions(pruned, value)
+        .or_else(|| {
+            source
+                .row_data_info
+                .and_then(|(info, local_idx)| dims_from_data_info(info, local_idx))
+                .map(|(w, h)| (w, h, true))
+        })
         .or_else(|| {
             extract_data_info(value)
-                .as_ref()
                 .or(root_data_info)
                 .and_then(|info| dims_from_data_info(info, idx))
                 .map(|(w, h)| (w, h, true))
@@ -839,8 +907,19 @@ fn extract_img_src(text: &str) -> Option<String> {
     let img_pos = lower.find("<img")?;
     let tail = &text[img_pos..];
     let lower_tail = &lower[img_pos..];
-    let src_pos = lower_tail.find("src=")?;
-    let after_src = &tail[src_pos + 4..];
+    let tag_end = lower_tail.find('>').unwrap_or(lower_tail.len());
+    let tag = &tail[..tag_end];
+    let lower_tag = &lower_tail[..tag_end];
+    let mut search_from = 0;
+    let src_pos = loop {
+        let rel = lower_tag[search_from..].find("src=")?;
+        let pos = search_from + rel;
+        if pos > 0 && lower_tag.as_bytes()[pos - 1].is_ascii_whitespace() {
+            break pos;
+        }
+        search_from = pos + 4;
+    };
+    let after_src = &tag[src_pos + 4..];
     let mut chars = after_src.trim_start().chars();
     let quote = chars.next()?;
     if quote == '"' || quote == '\'' {
@@ -970,12 +1049,12 @@ fn extract_dimensions(
 
 /// Finds the serving envelope's `dataInfo` on a value: either directly on
 /// the object or under its `result` wrapper (the JSONL row shape).
-fn extract_data_info(value: &serde_json::Value) -> Option<serde_json::Value> {
+fn extract_data_info(value: &serde_json::Value) -> Option<&serde_json::Value> {
     let obj = value.as_object()?;
     for key in ["dataInfo", "data_info"] {
         if let Some(info) = obj.get(key) {
             if info.is_object() {
-                return Some(info.clone());
+                return Some(info);
             }
         }
     }
@@ -983,7 +1062,7 @@ fn extract_data_info(value: &serde_json::Value) -> Option<serde_json::Value> {
         for key in ["dataInfo", "data_info"] {
             if let Some(info) = inner.get(key) {
                 if info.is_object() {
-                    return Some(info.clone());
+                    return Some(info);
                 }
             }
         }
@@ -1663,6 +1742,110 @@ mod tests {
             "the measured page states the render scale; the inferred page must adopt it"
         );
         assert_eq!(import.preflight.estimated_dimension_pages, vec![2]);
+    }
+
+    #[test]
+    fn unwraps_jsonl_row_envelopes_preserving_blocks_and_metadata() {
+        let rows = json!([
+            {
+                "result": {
+                    "layoutParsingResults": [{
+                        "prunedResult": {
+                            "page_size": [1654, 2339],
+                            "model_settings": {
+                                "markdownIgnoreLabels": ["header", "footer"]
+                            },
+                            "parsing_res_list": [
+                                {
+                                    "block_label": "doc_title",
+                                    "block_content": "南洋商报",
+                                    "block_bbox": [80, 60, 1500, 180],
+                                    "block_order": 1
+                                },
+                                {
+                                    "block_label": "text",
+                                    "block_content": "本报专电。",
+                                    "block_bbox": [80, 220, 1500, 900],
+                                    "block_order": 2
+                                }
+                            ],
+                            "markdown": { "text": "# 南洋商报\n\n本报专电。" }
+                        },
+                        "outputImages": { "layout.png": "https://example.com/layout.png" }
+                    }],
+                    "dataInfo": { "numPages": 1, "pages": [{ "width": 1654, "height": 2339 }], "type": "pdf" }
+                }
+            },
+            {
+                "result": {
+                    "layoutParsingResults": [{
+                        "prunedResult": {
+                            "parsing_res_list": [
+                                {
+                                    "block_label": "text",
+                                    "block_content": "次页正文。",
+                                    "block_bbox": [90, 100, 1200, 1400],
+                                    "block_order": 1
+                                }
+                            ],
+                            "markdown": { "text": "次页正文。" }
+                        }
+                    }],
+                    "dataInfo": { "numPages": 1, "pages": [{ "width": 1240, "height": 1754 }], "type": "pdf" }
+                }
+            }
+        ]);
+        let import = analyze_value(rows).unwrap();
+        assert_eq!(import.preflight.page_count, 2);
+        assert_eq!(import.preflight.block_count, 3);
+        assert!(import.preflight.has_parsing_results);
+        assert!(import.preflight.has_block_bbox);
+        assert!(import.preflight.has_output_images);
+        assert_eq!(
+            import.preflight.markdown_ignore_labels,
+            vec!["header".to_string(), "footer".to_string()]
+        );
+        assert_eq!(import.document.pages[0].blocks.len(), 2);
+        assert_eq!(import.document.pages[0].blocks[0].label, "doc_title");
+        assert_eq!(import.document.pages[1].blocks.len(), 1);
+        assert_eq!(import.document.pages[1].width, 1240.0);
+        assert_eq!(import.document.pages[1].height, 1754.0);
+        assert_eq!(import.page_texts[0].text, "# 南洋商报\n\n本报专电。");
+        assert_eq!(import.page_texts[1].text, "次页正文。");
+    }
+
+    #[test]
+    fn measured_page_is_not_overridden_by_larger_unmeasured_extent() {
+        let pages = json!([
+            {
+                "prunedResult": {
+                    "page_size": [1000, 1500],
+                    "parsing_res_list": [
+                        { "block_label": "text", "block_content": "a", "block_bbox": [0, 0, 900, 1400] }
+                    ]
+                }
+            },
+            extent_page(995.0, 1495.0)
+        ]);
+        let import = analyze_value(pages).unwrap();
+        assert!(!import.document.pages[0].dimensions_approximate);
+        assert_eq!(import.document.pages[0].width, 1000.0);
+        assert_eq!(import.document.pages[0].height, 1500.0);
+        assert!(import.document.pages[1].dimensions_approximate);
+        assert_eq!(import.document.pages[1].width, 1000.0);
+        assert_eq!(import.document.pages[1].height, 1500.0);
+    }
+
+    #[test]
+    fn extract_img_src_ignores_data_src_and_text_outside_img_tag() {
+        assert_eq!(
+            extract_img_src(r#"<img data-src="wrong.jpg" src="right.jpg" />"#).as_deref(),
+            Some("right.jpg")
+        );
+        assert_eq!(
+            extract_img_src(r#"<img alt="no source" /> src="after.jpg""#),
+            None
+        );
     }
 
     /// End-to-end check against a real Paddle web-export JSON on disk. No

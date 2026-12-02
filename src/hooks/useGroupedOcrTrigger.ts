@@ -86,14 +86,14 @@ export interface TriggerState {
 
 export function useGroupedOcrTrigger() {
   const currentFileId = useStore((s) => s.currentFileId);
-  const file = useStore((s) =>
-    s.currentFileId ? s.files.find((f) => f.id === s.currentFileId) ?? null : null
-  );
+  const hasUsableFile = useStore((s) => {
+    if (!s.currentFileId) return false;
+    const f = s.files.find((entry) => entry.id === s.currentFileId);
+    return !!f && !f.loadError;
+  });
   const docState = useStore((s) =>
     s.currentFileId ? s.getDocumentState(s.currentFileId) : null
   );
-  const pageStates = useStore((s) => s.pageStates);
-  const settings = useStore((s) => s.settings);
   const selectedArticleIds = useStore((s) => s.selectedArticleIds);
   const startJob = useStore((s) => s.startJob);
   const setRecognitionMode = useStore((s) => s.setRecognitionMode);
@@ -111,7 +111,7 @@ export function useGroupedOcrTrigger() {
     : 0;
 
   const ready = (() => {
-    if (!currentFileId || !file || !docState) return false;
+    if (!currentFileId || !hasUsableFile || !docState) return false;
     if (totalCount === 0) return false;
     if (selectedCount === 0) return false;
     // All selected articles must have at least one block to OCR.
@@ -132,20 +132,39 @@ export function useGroupedOcrTrigger() {
       return;
     }
     try {
-      if (!currentFileId || !file || !docState) return;
-      if (selectedSet.size === 0) {
+      const state = useStore.getState();
+      const fileId = state.currentFileId;
+      const file = fileId ? state.files.find((f) => f.id === fileId) ?? null : null;
+      const liveDoc = fileId ? state.getDocumentState(fileId) : null;
+      if (!fileId || !file || !liveDoc) return;
+      if (file.loadError) {
+        setError(file.loadError);
+        return;
+      }
+      const liveSelectedSet = new Set(state.selectedArticleIds);
+      if (liveSelectedSet.size === 0) {
         setError(t("trigger.selectArticles"));
         return;
       }
       setStarting(true);
-      const setupError = await providerSetupError(settings);
+      const setupError = await providerSetupError(state.settings);
       if (setupError) {
         setError(setupError);
         return;
       }
 
-      const plans = buildArticlePlans(currentFileId, docState, pageStates, (id) =>
-        selectedSet.has(id)
+      const fresh = useStore.getState();
+      const freshFile = fresh.files.find((f) => f.id === fileId);
+      if (!freshFile) {
+        setError(t("batch.removed"));
+        return;
+      }
+      const freshDoc = fresh.getDocumentState(fileId);
+      const plans = buildArticlePlans(
+        fileId,
+        freshDoc,
+        fresh.pageStates,
+        (id) => liveSelectedSet.has(id)
       );
       if ("error" in plans) {
         setError(plans.error);
@@ -159,17 +178,17 @@ export function useGroupedOcrTrigger() {
       }
 
       const req: GroupedOcrRequest = {
-        file_id: currentFileId,
-        path: file.path,
-        kind: file.kind,
-        preview_dpi: file.kind === "pdf" ? ACTIVE_PREVIEW_DPI : 0,
+        file_id: fileId,
+        path: freshFile.path,
+        kind: freshFile.kind,
+        preview_dpi: freshFile.kind === "pdf" ? ACTIVE_PREVIEW_DPI : 0,
         // OCR-grade DPI is derived backend-side from `settings.ocr_profile`
         // (see `OcrProfile::ocr_dpi` in Rust). The field is kept on the wire
         // for backward compatibility but the value is ignored.
         ocr_dpi: 0,
         articles,
-        newspaper_name: docState.newspaperName,
-        newspaper_date: docState.newspaperDate,
+        newspaper_name: freshDoc.newspaperName,
+        newspaper_date: freshDoc.newspaperDate,
       };
 
       setError(null);
@@ -179,9 +198,9 @@ export function useGroupedOcrTrigger() {
       startJob({
         jobId: job_id,
         kind: "grouped_ocr",
-        fileId: currentFileId,
-        newspaperName: docState.newspaperName,
-        newspaperDate: docState.newspaperDate,
+        fileId,
+        newspaperName: freshDoc.newspaperName,
+        newspaperDate: freshDoc.newspaperDate,
         requestedArticles: articles.map((a) => ({
           id: a.id,
           title: a.title,
@@ -195,7 +214,9 @@ export function useGroupedOcrTrigger() {
       setStarting(false);
       useStore.getState().releaseJobStart(owner);
     }
-  }, [currentFileId, file, docState, pageStates, settings, selectedSet, startJob, setRecognitionMode]);
+  }, [startJob, setRecognitionMode]);
+
+  const clearError = useCallback(() => setError(null), []);
 
   return {
     state: {
@@ -206,6 +227,6 @@ export function useGroupedOcrTrigger() {
       totalCount,
     } satisfies TriggerState,
     trigger,
-    clearError: () => setError(null),
+    clearError,
   };
 }

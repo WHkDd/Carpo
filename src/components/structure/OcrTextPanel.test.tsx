@@ -3,7 +3,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import React from "react";
-import { OcrTextPanel, buildLayoutDocumentFromRecognizedPages } from "./OcrTextPanel";
+import { OcrTextPanel } from "./OcrTextPanel";
+import { buildLayoutDocumentFromRecognizedPages } from "@/lib/layout-document";
 
 const { state, copyText, saveTextFile, isTauriRuntime, alertError, exportLayoutPdf, setSettings, listProviderModels, startProofread, getSecret } =
   vi.hoisted(() => ({
@@ -19,7 +20,6 @@ const { state, copyText, saveTextFile, isTauriRuntime, alertError, exportLayoutP
       articles: [] as Array<{ id: string; num: number; title: string }>,
       newspaperName: "申报",
       newspaperDate: "1945-08-15",
-      credentialRevision: 0,
       settings: {
         provider: "openai" as const,
         proofread_provider: null as string | null,
@@ -86,9 +86,6 @@ vi.mock("@/store", () => {
     get proofreadReviews() {
       return state.proofreadReviews;
     },
-    get credentialRevision() {
-      return state.credentialRevision;
-    },
     getDocumentState: () => ({
       articles: state.articles,
       newspaperName: state.newspaperName,
@@ -114,9 +111,6 @@ vi.mock("@/store", () => {
     setDocumentResult: vi.fn(),
     setSettings: (next: typeof state.settings) => {
       state.settings = next;
-    },
-    bumpCredentialRevision: () => {
-      state.credentialRevision += 1;
     },
     startJob: vi.fn(),
     // The shared job slot (see `claimJobStart` in jobSlice). Idle here — the
@@ -222,7 +216,6 @@ function reset() {
   state.recognizedPages = {};
   state.articles = [];
   state.proofreadReviews = {};
-  state.credentialRevision = 0;
   state.settings.proofread_provider = null;
   state.settings.proofread_model = "";
   state.settings.proofread_prompt = "";
@@ -458,5 +451,15 @@ describe("OcrTextPanel — flush before proofread (E2)", () => {
       })
     );
     vi.useRealTimers();
+  });
+
+  it("keeps the source textarea mounted when cleared to empty string", () => {
+    state.recognizedPages = { "file-1": { 1: page("原文") } };
+    render(<OcrTextPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "切换到源码" }));
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "" } });
+    expect(screen.getByRole("textbox")).toBe(textarea);
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
   });
 });

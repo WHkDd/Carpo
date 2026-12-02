@@ -7,12 +7,9 @@ use uuid::Uuid;
 use crate::secrets_store::SecretsStore;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct FileRecord {
     pub dir: PathBuf,
     pub path: PathBuf,
-    pub name: String,
-    pub ext: String,
     pub kind: FileKind,
 }
 
@@ -43,6 +40,22 @@ impl ServerState {
 
     pub fn insert_file(&self, id: Uuid, record: FileRecord) {
         self.files.lock().insert(id, record);
+    }
+
+    /// Atomically updates an existing file record. Returns `false` if the
+    /// entry was concurrently removed (so a racing rotation never resurrects a
+    /// deleted upload).
+    pub fn update_file<F>(&self, id: Uuid, f: F) -> bool
+    where
+        F: FnOnce(&mut FileRecord),
+    {
+        let mut guard = self.files.lock();
+        if let Some(record) = guard.get_mut(&id) {
+            f(record);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn file(&self, id: Uuid) -> Option<FileRecord> {

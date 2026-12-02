@@ -15,13 +15,14 @@ use std::{
 
 use ::image::{DynamicImage, GenericImageView};
 use pdfium_render::prelude::{PdfDocumentMetadataTagType, PdfRenderConfig, Pdfium, PdfiumError};
+use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
 use crate::pdf_chunk::{self, ChunkConfig, ChunkManifest};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PdfInfoData {
     pub page_count: u32,
     pub title: Option<String>,
@@ -75,16 +76,20 @@ pub fn init_pdfium() -> AppResult<Pdfium> {
 
 pub fn pdf_info_with(pdfium: &Pdfium, path: &Path) -> AppResult<PdfInfoData> {
     let document = load_document(pdfium, path)?;
+    Ok(pdf_info_doc(&document))
+}
+
+fn pdf_info_doc(document: &pdfium_render::prelude::PdfDocument<'_>) -> PdfInfoData {
     let title = document
         .metadata()
         .get(PdfDocumentMetadataTagType::Title)
         .map(|tag| tag.value().trim().to_string())
         .filter(|title| !title.is_empty());
 
-    Ok(PdfInfoData {
+    PdfInfoData {
         page_count: document.pages().len() as u32,
         title,
-    })
+    }
 }
 
 pub fn render_page_with(
@@ -93,7 +98,16 @@ pub fn render_page_with(
     page: u32,
     dpi: u32,
 ) -> AppResult<RenderedPage> {
-    let image = render_page_image_with(pdfium, path, page, dpi)?;
+    let document = load_document(pdfium, path)?;
+    render_page_doc(&document, page, dpi)
+}
+
+fn render_page_doc(
+    document: &pdfium_render::prelude::PdfDocument<'_>,
+    page: u32,
+    dpi: u32,
+) -> AppResult<RenderedPage> {
+    let image = render_page_image_capped_doc(document, page, dpi, None)?;
     let (width, height) = image.dimensions();
     let bytes = encode_preview_jpeg(image)?;
     Ok(RenderedPage {
@@ -261,6 +275,23 @@ pub fn render_page_image_capped_with(
     }
 
     let document = load_document(pdfium, path)?;
+    render_page_image_capped_doc(&document, page, dpi, max_long_edge)
+}
+
+fn render_page_image_capped_doc(
+    document: &pdfium_render::prelude::PdfDocument<'_>,
+    page: u32,
+    dpi: u32,
+    max_long_edge: Option<u32>,
+) -> AppResult<DynamicImage> {
+    if dpi == 0 {
+        return Err(AppError::Pdf("dpi must be greater than 0".to_string()));
+    }
+    if dpi > MAX_DPI {
+        return Err(AppError::Pdf(format!(
+            "dpi {dpi} exceeds maximum {MAX_DPI}"
+        )));
+    }
     let page_count = document.pages().len() as u32;
     if page == 0 || page > page_count {
         return Err(AppError::Pdf(format!(
@@ -346,7 +377,9 @@ fn pdfium_library_candidates() -> AppResult<Vec<PathBuf>> {
         }
     }
 
-    candidates.push(dev_pdfium_library_path()?);
+    if let Ok(path) = dev_pdfium_library_path() {
+        candidates.push(path);
+    }
     if let Some(path) = shared_pdfium_library_path() {
         candidates.push(path);
     }
@@ -401,7 +434,9 @@ fn shared_pdfium_library_path() -> Option<PathBuf> {
     let cache_root = env::var_os("CARPO_PDFIUM_CACHE_DIR")
         .map(PathBuf::from)
         .or_else(default_pdfium_cache_root)?;
-    let version = include_str!("../pdfium/VERSION").trim().replace('/', "_");
+    let version = include_str!("../../src-tauri/pdfium/VERSION")
+        .trim()
+        .replace('/', "_");
 
     Some(cache_root.join(version).join(arch).join(filename))
 }
@@ -433,7 +468,7 @@ fn map_pdfium_error(err: PdfiumError) -> AppError {
 }
 
 /// Synchronous chunking helper invoked from the PdfWorker thread.
-/// Creates a fresh `TempDir`, calls into [`pdf_chunk::build_chunks`],
+/// Creates a fresh `TempDir`, calls into [`pdf_chunk::build_chunks_cancellable`],
 /// and returns both so the caller can hold the dir alive for the
 /// lifetime of the OCR job.
 fn build_chunks_blocking(
@@ -443,12 +478,13 @@ fn build_chunks_blocking(
     source_size_bytes: u64,
     source_page_count: u32,
     config: &ChunkConfig,
+    cancel: Option<&CancellationToken>,
 ) -> AppResult<ChunkBuildOutput> {
     let temp_dir = tempfile::Builder::new()
         .prefix("carpo-paddle-chunks-")
         .tempdir()
         .map_err(|e| AppError::Internal(format!("create temp chunk dir: {e}")))?;
-    let manifests = pdf_chunk::build_chunks(
+    let manifests = pdf_chunk::build_chunks_cancellable(
         pdfium,
         source_path,
         requested_pages,
@@ -456,11 +492,57 @@ fn build_chunks_blocking(
         source_size_bytes,
         source_page_count,
         config,
+        cancel,
     )?;
     Ok(ChunkBuildOutput {
         temp_dir,
         manifests,
     })
+}
+
+struct CachedPdf<'a> {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    doc: pdfium_render::prelude::PdfDocument<'a>,
+}
+
+fn open_or_cached<'a, 'b>(
+    pdfium: &'a Pdfium,
+    cached: &'b mut Option<CachedPdf<'a>>,
+    path: &Path,
+) -> AppResult<&'b pdfium_render::prelude::PdfDocument<'a>> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AppError::FileNotFound(path.display().to_string())
+        } else {
+            AppError::Pdf(format!("stat {}: {e}", path.display()))
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(AppError::Pdf(format!(
+            "path is not a file: {}",
+            path.display()
+        )));
+    }
+    let modified = meta.modified().ok();
+    let len = meta.len();
+    let hit = cached
+        .as_ref()
+        .is_some_and(|c| c.path == path && c.len == len && c.modified == modified);
+    if !hit {
+        *cached = None;
+        let doc = pdfium
+            .load_pdf_from_file(path, None)
+            .map_err(map_pdfium_error)?;
+        *cached = Some(CachedPdf {
+            path: path.to_path_buf(),
+            modified,
+            len,
+            doc,
+        });
+    }
+    Ok(&cached.as_ref().unwrap().doc)
 }
 
 // --- PdfWorker --------------------------------------------------------------
@@ -499,6 +581,7 @@ enum PdfTask {
         source_page_count: u32,
         config: ChunkConfig,
         resp: oneshot::Sender<AppResult<ChunkBuildOutput>>,
+        cancel: Option<CancellationToken>,
     },
 }
 
@@ -559,10 +642,13 @@ impl PdfWorker {
                         return;
                     }
                 };
+                let mut cached_doc: Option<CachedPdf<'_>> = None;
                 while let Some(task) = rx.blocking_recv() {
                     match task {
                         PdfTask::Info { path, resp } => {
-                            let _ = resp.send(pdf_info_with(&pdfium, &path));
+                            let res = open_or_cached(&pdfium, &mut cached_doc, &path)
+                                .map(pdf_info_doc);
+                            let _ = resp.send(res);
                         }
                         PdfTask::RenderPng {
                             path,
@@ -570,7 +656,9 @@ impl PdfWorker {
                             dpi,
                             resp,
                         } => {
-                            let _ = resp.send(render_page_with(&pdfium, &path, page, dpi));
+                            let res = open_or_cached(&pdfium, &mut cached_doc, &path)
+                                .and_then(|doc| render_page_doc(doc, page, dpi));
+                            let _ = resp.send(res);
                         }
                         PdfTask::RenderImage {
                             path,
@@ -591,13 +679,11 @@ impl PdfWorker {
                                 )));
                                 continue;
                             }
-                            let _ = resp.send(render_page_image_capped_with(
-                                &pdfium,
-                                &path,
-                                page,
-                                dpi,
-                                max_long_edge,
-                            ));
+                            let res = open_or_cached(&pdfium, &mut cached_doc, &path)
+                                .and_then(|doc| {
+                                    render_page_image_capped_doc(doc, page, dpi, max_long_edge)
+                                });
+                            let _ = resp.send(res);
                         }
                         PdfTask::BuildChunks {
                             path,
@@ -606,7 +692,15 @@ impl PdfWorker {
                             source_page_count,
                             config,
                             resp,
+                            cancel,
                         } => {
+                            if cancel_fired(&cancel) {
+                                let _ = resp.send(Err(AppError::Cancelled(
+                                    "pdf chunking cancelled before start".into(),
+                                )));
+                                continue;
+                            }
+                            cached_doc = None;
                             let _ = resp.send(build_chunks_blocking(
                                 &pdfium,
                                 &path,
@@ -614,6 +708,7 @@ impl PdfWorker {
                                 source_size_bytes,
                                 source_page_count,
                                 &config,
+                                cancel.as_ref(),
                             ));
                         }
                     }
@@ -672,6 +767,26 @@ impl PdfWorker {
         source_page_count: u32,
         config: ChunkConfig,
     ) -> AppResult<ChunkBuildOutput> {
+        self.build_chunks_cancellable(
+            path,
+            requested_pages,
+            source_size_bytes,
+            source_page_count,
+            config,
+            None,
+        )
+        .await
+    }
+
+    pub async fn build_chunks_cancellable(
+        &self,
+        path: PathBuf,
+        requested_pages: Vec<u32>,
+        source_size_bytes: u64,
+        source_page_count: u32,
+        config: ChunkConfig,
+        cancel: Option<CancellationToken>,
+    ) -> AppResult<ChunkBuildOutput> {
         let (rtx, rrx) = oneshot::channel();
         self.dispatch(
             PdfTask::BuildChunks {
@@ -681,6 +796,7 @@ impl PdfWorker {
                 source_page_count,
                 config,
                 resp: rtx,
+                cancel,
             },
             rrx,
         )

@@ -14,7 +14,6 @@
     "fs:allow-write-file",
     "fs:allow-exists",
     "log:default",
-    "store:default",
     "clipboard-manager:allow-write-text",
     "notification:default"
   ]

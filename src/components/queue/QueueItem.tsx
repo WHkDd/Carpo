@@ -1,4 +1,4 @@
-import { forwardRef } from "react";
+import { forwardRef, memo, useMemo } from "react";
 import {
   Check,
   FileText,
@@ -14,7 +14,9 @@ import {
 } from "lucide-react";
 import type { FileEntry } from "@/lib/ipc-types";
 import { ACTIVE_ROW, cn } from "@/lib/utils";
-import { useStore, type AppStore } from "@/store";
+import { useStore } from "@/store";
+import type { RecognizedPage } from "@/store/jobSlice";
+import type { ProofreadReview } from "@/lib/proofread";
 import { isOcrFailureText } from "@/lib/batch-export";
 import { useT } from "@/i18n";
 import type { SearchRange } from "@/lib/queue-search";
@@ -24,60 +26,29 @@ import type { SearchRange } from "@/lib/queue-search";
 const NO_TAGS: string[] = [];
 const MAX_VISIBLE_TAGS = 2;
 
-function recognizedPageCount(state: AppStore, id: string): number {
-  const pages = state.recognizedPages[id] ?? {};
-  const recognized = new Set(
-    Object.entries(pages)
-      .filter(
-        ([, page]) =>
-          page.status === "done" &&
-          (page.text.trim() || (!page.textEdited && page.layout)),
-      )
-      .map(([page]) => page),
-  );
-  for (const [page, text] of Object.entries(state.pageOcrTexts[id] ?? {})) {
-    if (!pages[Number(page)] && text.trim() && !isOcrFailureText(text))
-      recognized.add(page);
+function countRecognizedPages(
+  pages: Record<number, RecognizedPage> | undefined,
+  pageTexts: Record<number, string> | undefined,
+): number {
+  let count = 0;
+  if (pages) {
+    for (const page of Object.values(pages)) {
+      if (
+        page.status === "done" &&
+        (page.text.trim() || (!page.textEdited && page.layout))
+      ) {
+        count += 1;
+      }
+    }
   }
-  return recognized.size;
-}
-
-function queueStatus(state: AppStore, file: FileEntry) {
-  if (file.loadError) return null;
-  const job = state.activeJob?.fileId === file.id ? state.activeJob : null;
-  const batch = state.batchExport;
-  if (
-    (job && (job.status === "running" || job.status === "cancelling")) ||
-    state.jobStartClaimFileId === file.id ||
-    (batch &&
-      (batch.status === "running" || batch.status === "cancelling") &&
-      batch.items.some(
-        (item) => item.fileId === file.id && item.status === "running",
-      ))
-  )
-    return "processing";
-  const pages = Object.values(state.recognizedPages[file.id] ?? {});
-  const reviews = Object.values(state.proofreadReviews[file.id] ?? {});
-  if (
-    job?.status === "error" ||
-    pages.some((page) => page.status === "failed") ||
-    reviews.some((review) => review.error) ||
-    Object.values(state.articleOcrTexts[file.id] ?? {}).some(isOcrFailureText)
-  )
-    return "failed";
-  if (reviews.length)
-    return reviews.some(
-      (review) =>
-        review.discarded > 0 ||
-        (review.appliedConflictSkipped ?? 0) > 0 ||
-        (review.status === "pending" && review.suggestions.length > 0),
-    )
-      ? "reviewPending"
-      : "reviewed";
-  const count = recognizedPageCount(state, file.id);
-  return count > 0 && count < (file.kind === "pdf" ? (file.pdfTotal ?? 1) : 1)
-    ? "partial"
-    : null;
+  if (pageTexts) {
+    for (const [pageKey, text] of Object.entries(pageTexts)) {
+      if (!pages?.[Number(pageKey)] && text.trim() && !isOcrFailureText(text)) {
+        count += 1;
+      }
+    }
+  }
+  return count;
 }
 
 const STATUS_ICONS = {
@@ -88,20 +59,92 @@ const STATUS_ICONS = {
   partial: CircleDashed,
 };
 
-/** Result modes coexist; processing/review status occupies one separate slot. */
-function QueueResultStatus({ file }: { file: FileEntry }) {
+/** Result modes coexist; processing/review status occupies one separate slot.
+ *  Subscribes only to per-file references and scalar flags so unrelated store
+ *  writes (60fps pan/zoom `setFileView`, other files' OCR) do O(1) reference
+ *  checks with zero per-frame allocations. */
+const QueueResultStatus = memo(function QueueResultStatus({
+  file,
+}: {
+  file: FileEntry;
+}) {
   const t = useT();
-  const wholeFile = useStore(
-    (state) => !file.loadError && recognizedPageCount(state, file.id) > 0,
+  const pages = useStore((s) => s.recognizedPages[file.id]);
+  const pageTexts = useStore((s) => s.pageOcrTexts[file.id]);
+  const articleTexts = useStore((s) => s.articleOcrTexts[file.id]);
+  const reviews = useStore((s) => s.proofreadReviews[file.id]);
+  const activeJobStatus = useStore((s) =>
+    s.activeJob?.fileId === file.id ? s.activeJob.status : null,
   );
-  const grouped = useStore(
-    (state) =>
-      !file.loadError &&
-      Object.values(state.articleOcrTexts[file.id] ?? {}).some(
-        (text) => text.trim() && !isOcrFailureText(text),
-      ),
-  );
-  const status = useStore((state) => queueStatus(state, file));
+  const startClaimed = useStore((s) => s.jobStartClaimFileId === file.id);
+  const batchRunning = useStore((s) => {
+    const batch = s.batchExport;
+    if (!batch || (batch.status !== "running" && batch.status !== "cancelling")) {
+      return false;
+    }
+    return batch.items.some(
+      (item) => item.fileId === file.id && item.status === "running",
+    );
+  });
+
+  const { wholeFile, grouped, status } = useMemo(() => {
+    if (file.loadError) {
+      return { wholeFile: false, grouped: false, status: null as keyof typeof STATUS_ICONS | null };
+    }
+    const recCount = countRecognizedPages(pages, pageTexts);
+    const hasWholeFile = recCount > 0;
+    const articleValues = articleTexts ? Object.values(articleTexts) : [];
+    const hasGrouped = articleValues.some(
+      (text) => text.trim() && !isOcrFailureText(text),
+    );
+    let nextStatus: keyof typeof STATUS_ICONS | null = null;
+    if (
+      activeJobStatus === "running" ||
+      activeJobStatus === "cancelling" ||
+      startClaimed ||
+      batchRunning
+    ) {
+      nextStatus = "processing";
+    } else {
+      const pageList = pages ? Object.values(pages) : [];
+      const reviewList: ProofreadReview[] = reviews ? Object.values(reviews) : [];
+      if (
+        activeJobStatus === "error" ||
+        pageList.some((page) => page.status === "failed") ||
+        reviewList.some((review) => review.error) ||
+        articleValues.some(isOcrFailureText)
+      ) {
+        nextStatus = "failed";
+      } else if (reviewList.length > 0) {
+        nextStatus = reviewList.some(
+          (review) =>
+            review.discarded > 0 ||
+            (review.appliedConflictSkipped ?? 0) > 0 ||
+            (review.status === "pending" && review.suggestions.length > 0),
+        )
+          ? "reviewPending"
+          : "reviewed";
+      } else if (
+        recCount > 0 &&
+        recCount < (file.kind === "pdf" ? (file.pdfTotal ?? 1) : 1)
+      ) {
+        nextStatus = "partial";
+      }
+    }
+    return { wholeFile: hasWholeFile, grouped: hasGrouped, status: nextStatus };
+  }, [
+    file.loadError,
+    file.kind,
+    file.pdfTotal,
+    pages,
+    pageTexts,
+    articleTexts,
+    reviews,
+    activeJobStatus,
+    startClaimed,
+    batchRunning,
+  ]);
+
   const Icon = status ? STATUS_ICONS[status] : null;
   return (
     <span className="flex shrink-0 items-center gap-1 text-foreground-subtle">
@@ -139,7 +182,7 @@ function QueueResultStatus({ file }: { file: FileEntry }) {
       )}
     </span>
   );
-}
+});
 
 interface QueueItemProps {
   entry: FileEntry;
@@ -165,8 +208,8 @@ interface QueueItemProps {
 const CELL_FOCUS =
   "focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
 
-export const QueueItem = forwardRef<HTMLDivElement, QueueItemProps>(
-  function QueueItem(
+export const QueueItem = memo(
+  forwardRef<HTMLDivElement, QueueItemProps>(function QueueItem(
     {
       entry,
       active,
@@ -311,7 +354,7 @@ export const QueueItem = forwardRef<HTMLDivElement, QueueItemProps>(
         </div>
       </div>
     );
-  },
+  }),
 );
 
 export const QueueItemCompact = forwardRef<HTMLDivElement, QueueItemProps>(

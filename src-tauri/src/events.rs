@@ -31,7 +31,10 @@ pub fn bridge(app: AppHandle, events: &EventBus) {
                 Ok(event) => {
                     let _ = app.emit(tauri_event_name(event.kind), event.payload);
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    log::warn!("tauri job event bridge lagged by {skipped} events");
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }

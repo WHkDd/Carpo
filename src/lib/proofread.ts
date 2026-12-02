@@ -47,6 +47,10 @@ export interface ProofreadReview {
   /** The text written when the review was applied — undo restores `baseText`
    *  and refuses to run if the user edited the text after applying. */
   appliedText?: string;
+  /** Whole-file only: whether the page was already `textEdited` before this
+   *  review was applied, so undoing a review restores block-level layout
+   *  exports instead of leaving `textEdited` permanently stuck `true`. */
+  priorTextEdited?: boolean;
   /** Set when the review was applied: how many accepted suggestions were
    *  skipped because an earlier applied suggestion already touched the same
    *  original-text interval (or insertion point). Shown next to the applied
@@ -210,14 +214,6 @@ export interface ApplySuggestionsResult {
   conflictSkipped: number;
 }
 
-/** One applied suggestion's claim on the original text: a character
- *  interval for replaced / deleted characters, or a zero-length insertion
- *  point (`start === end`) for a pure insertion. */
-interface TouchedInterval {
-  start: number;
-  end: number;
-}
-
 interface SpanWithIndices {
   start: number;
   end: number;
@@ -288,17 +284,14 @@ function diffOps(midB: string[], midA: string[]): DiffOp[] {
  * The span's characters become *slots*: slot i is the raw interval
  * [rawIndices[i], rawIndices[i+1]) — one character plus the whitespace that
  * follows it. Writing back slot by slot is what keeps a correction from
- * eating the line breaks around it. Returns the rebuilt span text and the
- * original-text intervals the edit actually touched (delete-runs and
- * standalone insertion points), which `applySuggestions` feeds into its
- * overlap model.
+ * eating the line breaks around it.
  */
 function rebuildSpan(
   raw: string,
   span: SpanWithIndices,
   beforeCps: string[],
   afterCps: string[]
-): { text: string; touched: TouchedInterval[] } {
+): string {
   const { end, rawIndices } = span;
   const slotEnd = (i: number): number =>
     i + 1 < rawIndices.length ? rawIndices[i + 1]! : end;
@@ -323,17 +316,7 @@ function rebuildSpan(
   const midB = beforeCps.slice(p, beforeCps.length - s);
   const midA = afterCps.slice(p, afterCps.length - s);
   const ops = diffOps(midB, midA);
-  // Raw offset of a mid-slot boundary: insertion `at` sits between mid-slot
-  // at-1 and mid-slot at (the end of the span when the mid region ends
-  // there and no suffix follows).
-  const midBoundary = (at: number): number =>
-    at < midB.length
-      ? rawIndices[p + at]!
-      : s > 0
-        ? rawIndices[p + midB.length]!
-        : end;
 
-  const touched: TouchedInterval[] = [];
   let out = "";
   for (let i = 0; i < p; i++) out += slotText(i);
   let k = 0;
@@ -346,8 +329,6 @@ function rebuildSpan(
     }
     if (op.type === "insert") {
       out += op.chars.join("");
-      const boundary = midBoundary(op.at);
-      touched.push({ start: boundary, end: boundary });
       k += 1;
       continue;
     }
@@ -357,9 +338,7 @@ function rebuildSpan(
     const delSlots = ops
       .slice(k, runEnd)
       .map((o) => p + (o as Extract<DiffOp, { type: "delete" }>).slot);
-    const first = delSlots[0]!;
     const last = delSlots[delSlots.length - 1]!;
-    touched.push({ start: rawIndices[first]!, end: slotEnd(last) });
     // The following insert-run, if any.
     const insChars: string[] = [];
     let next = runEnd;
@@ -391,7 +370,7 @@ function rebuildSpan(
   for (let i = beforeCps.length - s; i < beforeCps.length; i++) {
     out += slotText(i);
   }
-  return { text: out, touched };
+  return out;
 }
 
 /**
@@ -450,7 +429,6 @@ export function applySuggestions(
       (a, b) => a.span.start - b.span.start || a.index - b.index
     );
 
-  const touched: TouchedInterval[] = [];
   let conflictSkipped = 0;
   let out = "";
   let cursor = 0;
@@ -466,30 +444,16 @@ export function applySuggestions(
       // neither writes nor claims anything.
       continue;
     }
-    // Overlap model, two rules. (1) An applied suggestion claims its WHOLE
-    // span, kept slots included: the output is concatenated span by span, so
-    // a later span overlapping any part of an applied one would re-emit the
-    // shared characters (`叁月五日` + `五日下芋` must not write 五日 twice).
-    // `resolved` is sorted by span start and `cursor` is the previous
-    // applied span's end, so `span.start < cursor` is exactly "overlaps an
-    // applied span" — it also subsumes the delete/replace intervals in
-    // `touched`. (2) A zero-length insertion point blocks a span that
-    // strictly contains it; an insertion at the span's own boundary
-    // survives, because the rebuild never touches it.
-    const blocked =
-      span.start < cursor ||
-      touched.some((t) =>
-        t.start === t.end
-          ? span.start < t.start && t.start < span.end
-          : span.start < t.end && t.start < span.end
-      );
-    if (blocked) {
+    // An applied suggestion claims its whole span, kept slots included: the
+    // output is concatenated span by span, so a later span overlapping any
+    // part of an applied one would re-emit the shared characters. `resolved`
+    // is sorted by span start and `cursor` is the previous applied span's end,
+    // so `span.start < cursor` is exact.
+    if (span.start < cursor) {
       conflictSkipped += 1;
       continue;
     }
-    const rebuilt = rebuildSpan(text, span, beforeCps, afterCps);
-    out += text.slice(cursor, span.start) + rebuilt.text;
-    touched.push(...rebuilt.touched);
+    out += text.slice(cursor, span.start) + rebuildSpan(text, span, beforeCps, afterCps);
     cursor = span.end;
   }
   out += text.slice(cursor);
@@ -575,14 +539,17 @@ export function findBlockIndexForSuggestion(
   );
   const fallback = normalizeWhitespace(suggestion.before);
   if (needle.length === 0 && fallback.length === 0) return null;
+  let fallbackIndex: number | null = null;
   for (let i = 0; i < layout.blocks.length; i++) {
     const block = layout.blocks[i];
     if (!block || block.text.trim().length === 0) continue;
     const normalized = normalizeWhitespace(block.text);
     if (needle.length > 0 && normalized.includes(needle)) return i;
-    if (fallback.length > 0 && normalized.includes(fallback)) return i;
+    if (fallbackIndex === null && fallback.length > 0 && normalized.includes(fallback)) {
+      fallbackIndex = i;
+    }
   }
-  return null;
+  return fallbackIndex;
 }
 
 /** The verdicts that count as "applied" — accepted or hand-edited. */

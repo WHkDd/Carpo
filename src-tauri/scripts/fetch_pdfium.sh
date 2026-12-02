@@ -59,8 +59,26 @@ archive="${cache_dir}/${asset}"
 extract_dir="${cache_dir}/${asset%.tgz}"
 shared_output_dir="${cache_dir}/${output_arch}"
 output_dir="${pdfium_dir}/${output_arch}"
+output_lib="${output_dir}/${output_name}"
+version_stamp="${output_dir}/.version"
 
-mkdir -p "${cache_dir}" "${extract_dir}" "${shared_output_dir}" "${output_dir}"
+# Short-circuit when the target binary already matches the pinned VERSION
+# (covers repeated local builds and CI cache hits on src-tauri/pdfium/<arch>).
+if [[ -f "${output_lib}" && -f "${version_stamp}" ]] && [[ "$(tr -d '[:space:]' < "${version_stamp}")" == "${version}" ]]; then
+  echo "${output_lib}"
+  exit 0
+fi
+
+mkdir -p "${cache_dir}" "${shared_output_dir}" "${output_dir}"
+
+if [[ -f "${shared_output_dir}/${output_name}" ]]; then
+  cp "${shared_output_dir}/${output_name}" "${output_lib}"
+  printf '%s\n' "${version}" > "${version_stamp}"
+  echo "${output_lib}"
+  exit 0
+fi
+
+mkdir -p "${extract_dir}"
 
 if [[ ! -f "${archive}" ]]; then
   curl -fL --retry 3 --retry-delay 2 -o "${archive}" "${url}"
@@ -89,5 +107,6 @@ if [[ ! -f "${extract_dir}/${lib_path}" ]]; then
 fi
 
 cp "${extract_dir}/${lib_path}" "${shared_output_dir}/${output_name}"
-cp "${shared_output_dir}/${output_name}" "${output_dir}/${output_name}"
-echo "${output_dir}/${output_name}"
+cp "${shared_output_dir}/${output_name}" "${output_lib}"
+printf '%s\n' "${version}" > "${version_stamp}"
+echo "${output_lib}"

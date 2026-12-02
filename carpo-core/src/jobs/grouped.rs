@@ -66,7 +66,6 @@ pub struct ArticleOcrPlan {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GroupedOcrRequest {
-    #[allow(dead_code)]
     pub file_id: String,
     pub path: String,
     pub kind: FileKind,
@@ -79,14 +78,11 @@ pub struct GroupedOcrRequest {
     /// the wire so old frontends keep deserializing cleanly, but its value
     /// is ignored.
     #[serde(default)]
-    #[allow(dead_code)]
     pub ocr_dpi: u32,
     pub articles: Vec<ArticleOcrPlan>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub newspaper_name: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub newspaper_date: String,
 }
 
@@ -130,10 +126,6 @@ struct ErrorEvent {
 /// Spawns the worker task. The caller has already registered the job in the
 /// `JobRegistry` and holds the matching id + token. When the task exits it
 /// removes itself from the registry so cancel commands stop seeing a phantom.
-pub fn spawn(state: Arc<AppState>, req: GroupedOcrRequest, job_id: Uuid, token: CancellationToken) {
-    spawn_inner(state, req, job_id, token, None);
-}
-
 pub fn spawn_with_settings(
     state: Arc<AppState>,
     req: GroupedOcrRequest,
@@ -141,22 +133,10 @@ pub fn spawn_with_settings(
     token: CancellationToken,
     settings: config::NonSecretSettings,
 ) {
-    spawn_inner(state, req, job_id, token, Some(settings));
-}
-
-fn spawn_inner(
-    state: Arc<AppState>,
-    req: GroupedOcrRequest,
-    job_id: Uuid,
-    token: CancellationToken,
-    settings: Option<config::NonSecretSettings>,
-) {
     // Progress labels and failure messages emitted below are shown verbatim
     // in the UI, so pin the language to the settings this job runs with —
     // a caller-supplied override never went through `config::load`.
-    if let Some(settings) = settings.as_ref() {
-        crate::i18n::set_language(settings.language.unwrap_or_default());
-    }
+    crate::i18n::set_language(settings.language.unwrap_or_default());
     tokio::spawn(async move {
         let outcome = run(Arc::clone(&state), req, job_id, token, settings).await;
         state.jobs.remove(job_id);
@@ -178,12 +158,8 @@ async fn run(
     req: GroupedOcrRequest,
     job_id: Uuid,
     token: CancellationToken,
-    settings: Option<config::NonSecretSettings>,
+    settings: config::NonSecretSettings,
 ) -> AppResult<()> {
-    let settings = match settings {
-        Some(settings) => settings,
-        None => config::load(&state.data_dir)?,
-    };
     let secret_key = secret_key_for_provider(settings.provider);
     let secret = state.secrets.get(secret_key).await?;
     // Backend owns the OCR-DPI decision now: the request still carries
@@ -380,6 +356,12 @@ async fn run_one_block(
         }
     };
 
+    if token.is_cancelled() {
+        return BlockOutcome::Cancelled {
+            article_id: item.article_id,
+        };
+    }
+
     let prompt = settings.ocr_prompt.clone();
     let secret_ref: Option<&str> = secret.as_ref().as_deref();
     let ocr_call = ocr::recognize_with_retry(
@@ -393,10 +375,11 @@ async fn run_one_block(
         &token,
     );
     let recognized = tokio::select! {
-        r = ocr_call => r,
+        biased;
         _ = token.cancelled() => {
             return BlockOutcome::Cancelled { article_id: item.article_id };
         }
+        r = ocr_call => r,
     };
 
     match recognized {
@@ -569,22 +552,34 @@ fn page_scale(req: &GroupedOcrRequest, ocr_dpi: u32) -> f32 {
 /// `1.0`. Returns the intersection of the rect and the bitmap bounds when the
 /// rect partially exceeds them, and errors when there is no overlap at all.
 pub fn crop_block(bitmap: &DynamicImage, rect: &Rect, scale: f32) -> AppResult<DynamicImage> {
+    if ![rect.x, rect.y, rect.width, rect.height, scale]
+        .iter()
+        .all(|v| v.is_finite())
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+        || scale <= 0.0
+    {
+        return Err(AppError::Image("invalid block crop rectangle".into()));
+    }
     let (w, h) = bitmap.dimensions();
-    let raw_x = (rect.x * scale).round().max(0.0) as u32;
-    let raw_y = (rect.y * scale).round().max(0.0) as u32;
-    let raw_w = (rect.width * scale).round().max(1.0) as u32;
-    let raw_h = (rect.height * scale).round().max(1.0) as u32;
+    let wf = w as f64;
+    let hf = h as f64;
+    let sx0 = (rect.x as f64 * scale as f64).round();
+    let sy0 = (rect.y as f64 * scale as f64).round();
+    let sx1 = ((rect.x as f64 + rect.width as f64) * scale as f64).round();
+    let sy1 = ((rect.y as f64 + rect.height as f64) * scale as f64).round();
 
-    let x_max = raw_x.saturating_add(raw_w).min(w);
-    let y_max = raw_y.saturating_add(raw_h).min(h);
-    if raw_x >= w || raw_y >= h || raw_x >= x_max || raw_y >= y_max {
+    let x0 = sx0.clamp(0.0, wf) as u32;
+    let y0 = sy0.clamp(0.0, hf) as u32;
+    let x1 = sx1.clamp(0.0, wf) as u32;
+    let y1 = sy1.clamp(0.0, hf) as u32;
+
+    if x0 >= x1 || y0 >= y1 {
         return Err(AppError::Image(format!(
             "block crop is outside the page bitmap ({w}x{h})"
         )));
     }
-    let cw = x_max - raw_x;
-    let ch = y_max - raw_y;
-    Ok(bitmap.crop_imm(raw_x, raw_y, cw, ch))
+    Ok(bitmap.crop_imm(x0, y0, x1 - x0, y1 - y0))
 }
 
 /// JPEG quality for OCR uploads. Newspaper scans are lossy-compressed at the
@@ -595,11 +590,19 @@ pub fn crop_block(bitmap: &DynamicImage, rect: &Rect, scale: f32) -> AppResult<D
 pub(super) const OCR_JPEG_QUALITY: u8 = 90;
 
 /// Encodes a bitmap as a JPEG for the OCR upload path. JPEG carries no
-/// alpha channel, so RGBA inputs are flattened to RGB first.
+/// alpha channel, so RGBA inputs are flattened to RGB first; RGB8 inputs are
+/// borrowed directly without cloning the pixel buffer.
 pub(super) fn encode_ocr_jpeg(img: &DynamicImage) -> AppResult<Vec<u8>> {
     use image::codecs::jpeg::JpegEncoder;
 
-    let rgb = img.to_rgb8();
+    let owned;
+    let rgb = match img.as_rgb8() {
+        Some(borrowed) => borrowed,
+        None => {
+            owned = img.to_rgb8();
+            &owned
+        }
+    };
     let (w, h) = rgb.dimensions();
     let mut buf = Cursor::new(Vec::new());
     let mut encoder = JpegEncoder::new_with_quality(&mut buf, OCR_JPEG_QUALITY);
@@ -729,5 +732,71 @@ mod tests {
         let mut r = make_req(FileKind::Pdf);
         r.preview_dpi = 0;
         assert!(validate(&r).is_err());
+    }
+
+    #[test]
+    fn crop_block_negative_origin_intersects_without_shifting() {
+        let img = flat_image(100, 100);
+        // Starts at x=-20 with width 50 → overlaps [0, 30), not [0, 50).
+        let rect = Rect {
+            x: -20.0,
+            y: -10.0,
+            width: 50.0,
+            height: 40.0,
+        };
+        let out = crop_block(&img, &rect, 1.0).unwrap();
+        assert_eq!(out.dimensions(), (30, 30));
+
+        // Completely to the left of the canvas must error, not clamp to a
+        // shifted slice at x=0.
+        let off_left = Rect {
+            x: -50.0,
+            y: 10.0,
+            width: 20.0,
+            height: 20.0,
+        };
+        assert!(matches!(
+            crop_block(&img, &off_left, 1.0),
+            Err(AppError::Image(_))
+        ));
+    }
+
+    #[test]
+    fn crop_block_rejects_non_finite_or_non_positive_inputs() {
+        let img = flat_image(50, 50);
+        for (rect, scale) in [
+            (
+                Rect {
+                    x: f32::NAN,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                1.0,
+            ),
+            (
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 10.0,
+                },
+                1.0,
+            ),
+            (
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                0.0,
+            ),
+        ] {
+            assert!(matches!(
+                crop_block(&img, &rect, scale),
+                Err(AppError::Image(_))
+            ));
+        }
     }
 }
