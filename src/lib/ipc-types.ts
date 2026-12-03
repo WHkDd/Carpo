@@ -138,6 +138,8 @@ export interface Rect {
   y: number;
   width: number;
   height: number;
+  /** Degrees clockwise about the centre; omitted means 0. */
+  rotation?: number;
 }
 
 /** Reference to a block, scoped to a specific page within a file. Mirrors

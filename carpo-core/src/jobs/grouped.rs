@@ -46,6 +46,10 @@ pub struct Rect {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// Degrees clockwise about the rect's centre (the canvas convention).
+    /// Older clients omit it.
+    #[serde(default)]
+    pub rotation: f32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -552,14 +556,25 @@ fn page_scale(req: &GroupedOcrRequest, ocr_dpi: u32) -> f32 {
 /// `1.0`. Returns the intersection of the rect and the bitmap bounds when the
 /// rect partially exceeds them, and errors when there is no overlap at all.
 pub fn crop_block(bitmap: &DynamicImage, rect: &Rect, scale: f32) -> AppResult<DynamicImage> {
-    if ![rect.x, rect.y, rect.width, rect.height, scale]
-        .iter()
-        .all(|v| v.is_finite())
+    if ![
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        rect.rotation,
+        scale,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
         || rect.width <= 0.0
         || rect.height <= 0.0
         || scale <= 0.0
     {
         return Err(AppError::Image("invalid block crop rectangle".into()));
+    }
+    let turn = rect.rotation.rem_euclid(360.0);
+    if turn.min(360.0 - turn) > 1e-3 {
+        return crop_rotated(bitmap, rect, scale);
     }
     let (w, h) = bitmap.dimensions();
     let wf = w as f64;
@@ -580,6 +595,74 @@ pub fn crop_block(bitmap: &DynamicImage, rect: &Rect, scale: f32) -> AppResult<D
         )));
     }
     Ok(bitmap.crop_imm(x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Straightens a rotated rect into an upright `width × height` image, so a
+/// column traced on a tilted scan reaches OCR level and without its
+/// neighbours. Bilinear sampling; pixels past the bitmap edge are white,
+/// i.e. blank paper.
+fn crop_rotated(bitmap: &DynamicImage, rect: &Rect, scale: f32) -> AppResult<DynamicImage> {
+    let s = scale as f64;
+    let (bw, bh) = bitmap.dimensions();
+    let out_w = (rect.width as f64 * s).round().max(1.0) as u32;
+    let out_h = (rect.height as f64 * s).round().max(1.0) as u32;
+    let cx = (rect.x as f64 + rect.width as f64 / 2.0) * s;
+    let cy = (rect.y as f64 + rect.height as f64 / 2.0) * s;
+    let (sin, cos) = (rect.rotation as f64).to_radians().sin_cos();
+    let half_w = (out_w as f64 * cos.abs() + out_h as f64 * sin.abs()) / 2.0;
+    let half_h = (out_w as f64 * sin.abs() + out_h as f64 * cos.abs()) / 2.0;
+
+    // Only the rotated rect's bounding box is converted to RGB, never the
+    // whole page.
+    let x0 = (cx - half_w).floor().clamp(0.0, bw as f64) as u32;
+    let y0 = (cy - half_h).floor().clamp(0.0, bh as f64) as u32;
+    let x1 = (cx + half_w).ceil().clamp(0.0, bw as f64) as u32;
+    let y1 = (cy + half_h).ceil().clamp(0.0, bh as f64) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return Err(AppError::Image(format!(
+            "block crop is outside the page bitmap ({bw}x{bh})"
+        )));
+    }
+    let src = bitmap.crop_imm(x0, y0, x1 - x0, y1 - y0).to_rgb8();
+    let (sw, sh) = src.dimensions();
+    let ox = cx - x0 as f64;
+    let oy = cy - y0 as f64;
+
+    let mut out = image::RgbImage::from_pixel(out_w, out_h, image::Rgb([255, 255, 255]));
+    for v in 0..out_h {
+        for u in 0..out_w {
+            let lx = u as f64 + 0.5 - out_w as f64 / 2.0;
+            let ly = v as f64 + 0.5 - out_h as f64 / 2.0;
+            // Pixel centres sit at +0.5; shift back to sample-grid coordinates.
+            let px = ox + lx * cos - ly * sin - 0.5;
+            let py = oy + lx * sin + ly * cos - 0.5;
+            if px < -0.5 || py < -0.5 || px > sw as f64 - 0.5 || py > sh as f64 - 0.5 {
+                continue;
+            }
+            let fx = px.floor();
+            let fy = py.floor();
+            let (tx, ty) = (px - fx, py - fy);
+            let at = |x: f64, y: f64| {
+                let x = x.clamp(0.0, (sw - 1) as f64) as u32;
+                let y = y.clamp(0.0, (sh - 1) as f64) as u32;
+                src.get_pixel(x, y).0
+            };
+            let (p00, p10, p01, p11) = (
+                at(fx, fy),
+                at(fx + 1.0, fy),
+                at(fx, fy + 1.0),
+                at(fx + 1.0, fy + 1.0),
+            );
+            let mut px_out = [0u8; 3];
+            for c in 0..3 {
+                let top = p00[c] as f64 * (1.0 - tx) + p10[c] as f64 * tx;
+                let bottom = p01[c] as f64 * (1.0 - tx) + p11[c] as f64 * tx;
+                px_out[c] = (top * (1.0 - ty) + bottom * ty).round() as u8;
+            }
+            out.put_pixel(u, v, image::Rgb(px_out));
+        }
+    }
+    Ok(DynamicImage::ImageRgb8(out))
 }
 
 /// JPEG quality for OCR uploads. Newspaper scans are lossy-compressed at the
@@ -673,6 +756,7 @@ mod tests {
                         y: 0.0,
                         width: 10.0,
                         height: 10.0,
+                        rotation: 0.0,
                     },
                     order: 1,
                 }],
@@ -696,6 +780,7 @@ mod tests {
             y: 10.0,
             width: 20.0,
             height: 30.0,
+            rotation: 0.0,
         };
         let out = crop_block(&img, &rect, 2.0).unwrap();
         assert_eq!(out.dimensions(), (40, 60));
@@ -709,6 +794,7 @@ mod tests {
             y: 40.0,
             width: 100.0,
             height: 100.0,
+            rotation: 0.0,
         };
         let out = crop_block(&img, &rect, 1.0).unwrap();
         assert_eq!(out.dimensions(), (10, 10));
@@ -722,6 +808,7 @@ mod tests {
             y: 100.0,
             width: 10.0,
             height: 10.0,
+            rotation: 0.0,
         };
         let err = crop_block(&img, &rect, 1.0).unwrap_err();
         assert!(matches!(err, AppError::Image(_)));
@@ -743,6 +830,7 @@ mod tests {
             y: -10.0,
             width: 50.0,
             height: 40.0,
+            rotation: 0.0,
         };
         let out = crop_block(&img, &rect, 1.0).unwrap();
         assert_eq!(out.dimensions(), (30, 30));
@@ -754,11 +842,64 @@ mod tests {
             y: 10.0,
             width: 20.0,
             height: 20.0,
+            rotation: 0.0,
         };
         assert!(matches!(
             crop_block(&img, &off_left, 1.0),
             Err(AppError::Image(_))
         ));
+    }
+
+    #[test]
+    fn crop_block_straightens_rotated_rect() {
+        // A dark 20×40 column tilted 10° on a white page, with a dark
+        // neighbour column 15px to its right. The upright crop of the tilted
+        // rect must be all column and none of the neighbour.
+        let (w, h) = (120u32, 120u32);
+        let (cx, cy) = (50.0f64, 60.0f64);
+        let (sin, cos) = 10f64.to_radians().sin_cos();
+        let page = ImageBuffer::from_fn(w, h, |x, y| {
+            let (dx, dy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
+            // Into the column's own frame (inverse rotation).
+            let (lx, ly) = (dx * cos + dy * sin, -dx * sin + dy * cos);
+            let in_col = lx.abs() < 10.0 && ly.abs() < 20.0;
+            let in_neighbour = lx > 25.0 && lx < 45.0 && ly.abs() < 20.0;
+            if in_col {
+                Rgba([0, 0, 0, 255])
+            } else if in_neighbour {
+                Rgba([10, 10, 10, 255])
+            } else {
+                Rgba([255, 255, 255, 255])
+            }
+        });
+        let img = DynamicImage::ImageRgba8(page);
+        let rect = Rect {
+            x: 40.0,
+            y: 40.0,
+            width: 20.0,
+            height: 40.0,
+            rotation: 10.0,
+        };
+        let out = crop_block(&img, &rect, 1.0).unwrap().to_rgb8();
+        assert_eq!(out.dimensions(), (20, 40));
+        // Skip the 1px antialiased rim; the interior is solid column.
+        for y in 1..39 {
+            for x in 1..19 {
+                assert!(out.get_pixel(x, y).0[0] < 64, "({x},{y}) not column");
+            }
+        }
+        // Unrotated, the same rect would catch white paper at its corners.
+        let flat = crop_block(
+            &img,
+            &Rect {
+                rotation: 0.0,
+                ..rect
+            },
+            1.0,
+        )
+        .unwrap()
+        .to_rgb8();
+        assert!(flat.pixels().any(|p| p.0[0] > 200));
     }
 
     #[test]
@@ -771,6 +912,7 @@ mod tests {
                     y: 0.0,
                     width: 10.0,
                     height: 10.0,
+                    rotation: 0.0,
                 },
                 1.0,
             ),
@@ -780,6 +922,7 @@ mod tests {
                     y: 0.0,
                     width: 0.0,
                     height: 10.0,
+                    rotation: 0.0,
                 },
                 1.0,
             ),
@@ -789,6 +932,7 @@ mod tests {
                     y: 0.0,
                     width: 10.0,
                     height: 10.0,
+                    rotation: 0.0,
                 },
                 0.0,
             ),

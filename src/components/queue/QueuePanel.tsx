@@ -181,7 +181,7 @@ function QueueContextMenu({
               onSelect(item.key);
             }}
             className={cn(
-              "block w-full rounded px-2 py-1.5 text-left outline-none hover:bg-surface-2 focus:bg-surface-2 disabled:opacity-40",
+              "block w-full rounded px-2 py-1.5 text-left outline-none hover:bg-surface-2 focus-visible:bg-surface-2 disabled:opacity-40",
               item.key === "remove" && "text-destructive",
             )}
           >

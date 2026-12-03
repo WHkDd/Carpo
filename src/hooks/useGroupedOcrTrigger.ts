@@ -54,7 +54,13 @@ export function buildArticlePlans(
       blocks.push({
         page: ref.page,
         block_id: ref.blockId,
-        rect: { x: block.x, y: block.y, width: block.w, height: block.h },
+        rect: {
+          x: block.x,
+          y: block.y,
+          width: block.w,
+          height: block.h,
+          rotation: block.rotation ?? 0,
+        },
         order: ref.order,
       });
     }

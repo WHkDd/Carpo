@@ -548,11 +548,17 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
       const node = e.target as KRect;
       const blockId = node.id();
       if (!blockId) return;
+      // The node sits at the box centre (see BlockRect), and the Transformer
+      // scales around that local point, so the centre stays at `node.x/y`.
+      const w = node.width() * node.scaleX();
+      const h = node.height() * node.scaleY();
+      const rotation = ((((node.rotation() + 180) % 360) + 360) % 360) - 180;
       useStore.getState().updateBlock(ctx.fileId, ctx.page, blockId, {
-        x: node.x(),
-        y: node.y(),
-        w: node.width() * node.scaleX(),
-        h: node.height() * node.scaleY(),
+        x: node.x() - w / 2,
+        y: node.y() - h / 2,
+        w,
+        h,
+        rotation: Math.abs(rotation) < 1e-3 ? 0 : rotation,
       });
       node.scaleX(1);
       node.scaleY(1);
@@ -600,8 +606,8 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
       if (!order.includes(blockId)) {
         // Single-block edit drag (e.g. a grouped block being repositioned).
         useStore.getState().updateBlock(ctx.fileId, ctx.page, blockId, {
-          x: node.x(),
-          y: node.y(),
+          x: node.x() - node.offsetX(),
+          y: node.y() - node.offsetY(),
         });
         dragStartPos.current = {};
         return;
@@ -610,7 +616,10 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
       order.forEach((id) => {
         const peer = blockRefs.current[id];
         if (!peer) return;
-        updates.push({ id, patch: { x: peer.x(), y: peer.y() } });
+        updates.push({
+          id,
+          patch: { x: peer.x() - peer.offsetX(), y: peer.y() - peer.offsetY() },
+        });
       });
       if (updates.length > 0) {
         useStore.getState().updateBlocks(ctx.fileId, ctx.page, updates);
@@ -759,7 +768,11 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
               {manualDrawMode && (
                 <Transformer
                   ref={transformerRef}
-                  rotateEnabled={false}
+                  // Fine rotation for slightly tilted scans; snaps back to
+                  // level within 1° so an untilted box stays exactly 0.
+                  rotateEnabled
+                  rotationSnaps={[0]}
+                  rotationSnapTolerance={1}
                   keepRatio={false}
                   flipEnabled={false}
                   borderStroke={accent.strong}

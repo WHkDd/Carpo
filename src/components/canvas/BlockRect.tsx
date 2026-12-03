@@ -80,8 +80,13 @@ function BlockRectImpl(props: BlockRectProps) {
     <Rect
       id={block.id}
       ref={setNodeRef}
-      x={block.x}
-      y={block.y}
+      // Positioned by its centre so rotation pivots there; readers convert
+      // back with `node.x() - node.offsetX()`.
+      x={block.x + block.w / 2}
+      y={block.y + block.h / 2}
+      offsetX={block.w / 2}
+      offsetY={block.h / 2}
+      rotation={block.rotation ?? 0}
       width={block.w}
       height={block.h}
       fill={baseFill}

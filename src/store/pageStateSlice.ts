@@ -14,6 +14,10 @@ export interface Block {
   y: number;
   w: number;
   h: number;
+  /** Degrees clockwise about the box centre; absent means 0. `x/y/w/h` stay
+   *  the unrotated box, so a tilted scan can be traced without pulling in the
+   *  neighbouring column. */
+  rotation?: number;
   articleId: string | null;
   articleOrder: number | null;
 }

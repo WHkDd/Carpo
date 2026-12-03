@@ -46,11 +46,19 @@ export function unionBlockRect(blocks: Block[]): CaptureRect | null {
     ) {
       continue;
     }
-    // A block dragged right-to-left is stored with a negative size.
-    const x0 = Math.min(block.x, block.x + block.w);
-    const x1 = Math.max(block.x, block.x + block.w);
-    const y0 = Math.min(block.y, block.y + block.h);
-    const y1 = Math.max(block.y, block.y + block.h);
+    // A block dragged right-to-left is stored with a negative size; a rotated
+    // one contributes its axis-aligned bounds.
+    const rad = ((block.rotation ?? 0) * Math.PI) / 180;
+    const halfW =
+      (Math.abs(block.w * Math.cos(rad)) + Math.abs(block.h * Math.sin(rad))) / 2;
+    const halfH =
+      (Math.abs(block.w * Math.sin(rad)) + Math.abs(block.h * Math.cos(rad))) / 2;
+    const cx = block.x + block.w / 2;
+    const cy = block.y + block.h / 2;
+    const x0 = cx - halfW;
+    const x1 = cx + halfW;
+    const y0 = cy - halfH;
+    const y1 = cy + halfH;
     left = Math.min(left, x0);
     top = Math.min(top, y0);
     right = Math.max(right, x1);

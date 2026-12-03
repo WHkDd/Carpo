@@ -116,6 +116,7 @@ describe("planBatchFile", () => {
       y: 0,
       width: 10,
       height: 10,
+      rotation: 0,
     });
 
     const plain = planBatchFile(useStore.getState(), "plain");
