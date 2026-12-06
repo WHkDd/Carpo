@@ -195,6 +195,11 @@ export const zh = {
 
   "toolbar.toggleDraw": "切换框选模式（V）",
   "toolbar.exitDraw": "退出框选",
+  "toolbar.detectLayout": "识别版面",
+  "toolbar.detectLayoutBusy": "识别中…",
+  "toolbar.detectLayoutHint": "用 Paddle 识别本页版面，生成可点选的选框（重新识别只替换未归组的自动选框）",
+  "toolbar.detectLayoutStop": "点击停止等待",
+  "toolbar.detectLayoutUnmapped": "版面尺寸与页面对不上，无法放置选框",
   "toolbar.draw": "框选识别",
   "toolbar.enterWholeFile": "进入全文识别模式",
   "toolbar.backToGrouped": "返回框选模式",
@@ -702,6 +707,11 @@ export const en: Record<MessageKey, string> = {
 
   "toolbar.toggleDraw": "Toggle box-selection mode (V)",
   "toolbar.exitDraw": "Exit boxes",
+  "toolbar.detectLayout": "Detect layout",
+  "toolbar.detectLayoutBusy": "Detecting…",
+  "toolbar.detectLayoutHint": "Detect this page's layout with Paddle and add the blocks as boxes to pick (re-running only replaces ungrouped detected boxes)",
+  "toolbar.detectLayoutStop": "Click to stop waiting",
+  "toolbar.detectLayoutUnmapped": "The layout's size doesn't match this page, so the boxes can't be placed",
   "toolbar.draw": "Box OCR",
   "toolbar.enterWholeFile": "Switch to whole-file OCR",
   "toolbar.backToGrouped": "Back to box-selection mode",

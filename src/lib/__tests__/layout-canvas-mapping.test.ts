@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   LAYOUT_MAPPING_TOLERANCE,
   layoutCanvasMapping,
+  layoutToSelectionBoxes,
   polygonBoundingRect,
   scaleLayoutBBox,
   scaleLayoutPolygon,
@@ -200,5 +201,41 @@ describe("FO 17/1007 page 1", () => {
     // as page 1 does.
     const rect = scaleLayoutBBox(BLOCK, layoutCanvasMapping(INFERRED, BITMAP)!);
     expect(relativeError(rect.x, truth.x)).toBeLessThan(0.02);
+  });
+});
+
+describe("layoutToSelectionBoxes", () => {
+  it("turns a tilted quad into a rotated box at half scale and drops non-article labels", () => {
+    // A 200×100 column tilted 10° clockwise about (500, 500), in a layout
+    // twice the canvas size.
+    const rad = (10 * Math.PI) / 180;
+    const corner = (dx: number, dy: number): [number, number] => [
+      500 + dx * Math.cos(rad) - dy * Math.sin(rad),
+      500 + dx * Math.sin(rad) + dy * Math.cos(rad),
+    ];
+    const boxes = layoutToSelectionBoxes(
+      {
+        index: 1,
+        width: 2000,
+        height: 3000,
+        blocks: [
+          {
+            label: "vertical_text",
+            text: "",
+            bbox: [0, 0, 1, 1],
+            polygon: [corner(-100, -50), corner(100, -50), corner(100, 50), corner(-100, 50)],
+          },
+          { label: "image", text: "", bbox: [0, 0, 100, 100] },
+        ],
+      },
+      { width: 1000, height: 1500 },
+    );
+    expect(boxes).toHaveLength(1);
+    const box = boxes![0]!;
+    expect(box.rotation).toBeCloseTo(10);
+    expect(box.w).toBeCloseTo(100);
+    expect(box.h).toBeCloseTo(50);
+    expect(box.x + box.w / 2).toBeCloseTo(250);
+    expect(box.y + box.h / 2).toBeCloseTo(250);
   });
 });

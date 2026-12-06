@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { PanelLeft, ScanText, Square } from "lucide-react";
+import { LayoutGrid, Loader2, PanelLeft, ScanText, Square } from "lucide-react";
 import { useStore } from "@/store";
 import { useT } from "@/i18n";
 import { isImeCommit } from "@/lib/ime";
 import { appErrorMessage } from "@/lib/ipc-types";
+import type { FileEntry } from "@/lib/ipc-types";
+import { layoutToSelectionBoxes } from "@/lib/layout-document";
+import { detectLayout } from "@/lib/tauri";
 import {
   formatPageRangeLabel,
   PageRangeError,
@@ -82,6 +85,13 @@ export function Toolbar() {
                 {manualDrawMode ? t("toolbar.exitDraw") : t("toolbar.draw")}
               </span>
             </button>
+          )}
+
+          {groupedActive && manualDrawMode && (
+            <DetectLayoutButton
+              key={`${currentFile.id}:${currentFile.currentPage ?? 1}`}
+              file={currentFile}
+            />
           )}
 
           <button
@@ -300,5 +310,94 @@ function PageRangeChip({
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * Draw mode's "识别版面": fills the page with Paddle's layout blocks as
+ * ungrouped selection boxes. Reuses the page's whole-file layout when there
+ * is one; otherwise asks Paddle, which can sit in the hosted queue for
+ * minutes. Clicking again while waiting stops waiting — the request itself
+ * can't be withdrawn, its answer is just dropped.
+ */
+function DetectLayoutButton({ file }: { file: FileEntry }) {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const runRef = useRef(0);
+
+  const onClick = async () => {
+    if (busy) {
+      runRef.current++;
+      setBusy(false);
+      return;
+    }
+    const page = file.currentPage ?? 1;
+    // A PDF's payload can still be the previous page mid-navigation.
+    const image =
+      file.payload && (file.kind !== "pdf" || file.payloadPage === page)
+        ? { width: file.payload.width, height: file.payload.height }
+        : null;
+    if (!image) return;
+    const run = ++runRef.current;
+    setError(null);
+    setBusy(true);
+    try {
+      const cached = useStore.getState().recognizedPages[file.id]?.[page]?.layout;
+      const layout = cached ?? (await detectLayout(file, page));
+      if (run !== runRef.current) return;
+      const boxes = layoutToSelectionBoxes(layout, image);
+      if (!boxes) {
+        setError(t("toolbar.detectLayoutUnmapped"));
+        return;
+      }
+      useStore.getState().replaceAutoBlocks(
+        file.id,
+        page,
+        boxes.map((box) => ({
+          ...box,
+          id: crypto.randomUUID(),
+          auto: true,
+          articleId: null,
+          articleOrder: null,
+        })),
+      );
+    } catch (e) {
+      if (run === runRef.current) setError(appErrorMessage(e));
+    } finally {
+      if (run === runRef.current) setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={onClick}
+        disabled={!file.payload}
+        title={busy ? t("toolbar.detectLayoutStop") : t("toolbar.detectLayoutHint")}
+        className={`flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium leading-none transition-colors disabled:opacity-50 ${
+          busy
+            ? "bg-primary-muted text-foreground"
+            : "text-foreground-muted hover:bg-surface-2 hover:text-foreground"
+        }`}
+      >
+        {busy ? (
+          <Loader2 className="h-3 w-3 animate-spin" />
+        ) : (
+          <LayoutGrid className="h-3 w-3" />
+        )}
+        <span>{busy ? t("toolbar.detectLayoutBusy") : t("toolbar.detectLayout")}</span>
+      </button>
+      {error && (
+        <span
+          className="max-w-[260px] truncate text-[11px] text-destructive"
+          role="alert"
+          title={error}
+        >
+          {error}
+        </span>
+      )}
+    </>
   );
 }

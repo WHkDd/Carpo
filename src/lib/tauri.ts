@@ -3,6 +3,7 @@ import { t } from "@/i18n";
 import { isTauriRuntime } from "./runtime";
 import { HttpAppError } from "./ipc-types";
 import type {
+  FileKind,
   GroupedOcrRequest,
   JobEventEnvelope,
   JobListEntry,
@@ -15,6 +16,7 @@ import type {
   WholeFileOcrRequest,
 } from "./ipc-types";
 import type {
+  LayoutPage,
   LayoutPdfExportRequest,
   LayoutPdfExportResult,
   PaddleJsonImport,
@@ -232,6 +234,23 @@ export async function startProofread(
     });
   }
   return invoke<JobStarted>("start_proofread", { req });
+}
+
+/** Paddle layout detection for one page (draw mode's "识别版面"). Can take
+ *  minutes: it waits on the hosted Paddle queue. */
+export async function detectLayout(
+  file: { id: string; path: string; kind: FileKind },
+  page: number,
+): Promise<LayoutPage> {
+  if (!isTauriRuntime()) {
+    return httpJson<LayoutPage>("/api/ocr/layout", {
+      method: "POST",
+      body: JSON.stringify({ file_id: file.id, page }),
+    });
+  }
+  return invoke<LayoutPage>("detect_layout", {
+    req: { path: file.path, kind: file.kind, page },
+  });
 }
 
 export async function listProviderModels(opts?: {

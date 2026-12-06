@@ -75,6 +75,7 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::set_settings,
             commands::ocr::start_grouped_ocr,
+            commands::ocr::detect_layout,
             commands::ocr::start_whole_file_ocr,
             commands::ocr::start_proofread,
             commands::ocr::list_provider_models,

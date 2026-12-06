@@ -197,7 +197,7 @@ pub async fn recognize(
 ///     irregular columns) — the only workload Carpo is built for.
 /// If a future workflow needs a non-VL model, gate it behind a per-model
 /// payload builder rather than just adding the id to this list.
-pub const PADDLE_MODELS: &[&str] = &["PaddleOCR-VL-1.6", "PaddleOCR-VL"];
+pub const PADDLE_MODELS: &[&str] = &["PaddleOCR-VL-1.6", "PaddleOCR-VL-1.8"];
 
 /// Fetches the model list for the active provider. Backs the "refresh models"
 /// button

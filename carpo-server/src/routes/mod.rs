@@ -56,6 +56,7 @@ pub fn router() -> Router<ServerState> {
             delete(settings::delete_secret),
         )
         .route("/api/ocr/grouped", post(ocr::start_grouped_ocr))
+        .route("/api/ocr/layout", post(ocr::detect_layout))
         .route("/api/ocr/whole-file", post(ocr::start_whole_file_ocr))
         .route(
             "/api/ocr/proofread",

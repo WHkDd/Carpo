@@ -257,8 +257,8 @@ pub fn analyze_value(root: serde_json::Value) -> AppResult<PaddleJsonImport> {
     if !any_polygon {
         warnings.push(
             crate::tr!(
-                "缺少 block_polygon_points，将退回矩形 bbox 渲染",
-                "block_polygon_points is missing — falling back to rectangular bboxes"
+                "缺少 block_polygon_points / block_quad，将退回矩形 bbox 渲染",
+                "block_polygon_points / block_quad is missing — falling back to rectangular bboxes"
             )
             .into(),
         );
@@ -871,6 +871,9 @@ fn parse_block(raw: &serde_json::Value) -> Option<LayoutBlock> {
     let polygon = obj
         .get("block_polygon_points")
         .or_else(|| obj.get("blockPolygonPoints"))
+        // PaddleOCR-VL-1.8 renamed the four-point box to `block_quad`.
+        .or_else(|| obj.get("block_quad"))
+        .or_else(|| obj.get("blockQuad"))
         .and_then(parse_polygon);
     let order = obj
         .get("block_order")
@@ -1510,6 +1513,30 @@ mod tests {
         let polygon = block.polygon.as_ref().expect("polygon present");
         assert_eq!(polygon.len(), 4);
         assert_eq!(polygon[2], [100.0, 100.0]);
+        assert!(import.preflight.has_polygon_points);
+    }
+
+    #[test]
+    fn reads_vl_1_8_block_quad_as_polygon() {
+        let root = json!([{
+            "prunedResult": {
+                "page_size": [800, 1000],
+                "parsing_res_list": [
+                    {
+                        "block_label": "text",
+                        "block_content": "x",
+                        "block_bbox": [0, 0, 64, 64],
+                        "block_quad": [[0.25, 0.03], [64.2, 0.04], [64.2, 64.0], [0.25, 64.0]]
+                    }
+                ]
+            }
+        }]);
+        let import = analyze_value(root).unwrap();
+        let polygon = import.document.pages[0].blocks[0]
+            .polygon
+            .as_ref()
+            .expect("block_quad read as polygon");
+        assert_eq!(polygon[1], [64.2, 0.04]);
         assert!(import.preflight.has_polygon_points);
     }
 

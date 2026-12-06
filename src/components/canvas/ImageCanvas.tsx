@@ -61,6 +61,20 @@ function getActivePage(): { fileId: string; page: number } | null {
   return { fileId: file.id, page: file.currentPage ?? 1 };
 }
 
+/** Resolves the single focused block that owns the Transformer handles and is
+ *  targeted by a plain Delete / Backspace press. */
+export function resolveActiveBlockId(
+  selectionOrder: readonly string[],
+  resizeTargetId: string | null,
+  editingBlockId: string | null
+): string | null {
+  if (editingBlockId) return editingBlockId;
+  if (resizeTargetId && selectionOrder.includes(resizeTargetId)) {
+    return resizeTargetId;
+  }
+  return selectionOrder[selectionOrder.length - 1] ?? null;
+}
+
 export const ImageCanvas = forwardRef<CanvasController, object>(
   function ImageCanvas(_props, ref) {
     const t = useT();
@@ -256,6 +270,8 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
       y: number;
       blockId: string;
     } | null>(null);
+    const ctxMenuOpenRef = useRef(false);
+    ctxMenuOpenRef.current = ctxMenu !== null;
     const [deleteConfirm, setDeleteConfirm] = useState<{
       ids: string[];
     } | null>(null);
@@ -289,6 +305,13 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
     }, [deleteConfirm]);
     const [colorVersion, setColorVersion] = useState(0);
     const [resizeTargetId, setResizeTargetId] = useState<string | null>(null);
+    const resizeTargetIdRef = useRef<string | null>(null);
+    resizeTargetIdRef.current = resizeTargetId;
+    const pendingDeselectRef = useRef<
+      | { kind: "selection"; fileId: string; page: number; blockId: string }
+      | { kind: "editing"; fileId: string; page: number; blockId: string }
+      | null
+    >(null);
     const [isPanning, setIsPanning] = useState(false);
 
     useImperativeHandle(ref, () => controller, [controller]);
@@ -339,25 +362,34 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
       [blockById, performDelete]
     );
 
-    const requestDeleteSelected = useCallback(() => {
-      const ctx = getActivePage();
-      if (!ctx) return;
-      const s = useStore.getState();
-      const order = [...s.getSelectionOrder(ctx.fileId, ctx.page)];
-      if (order.length > 0) {
-        requestDelete(order);
-        return;
-      }
-      const editingId = s.getEditingBlockId(ctx.fileId, ctx.page);
-      if (editingId) {
-        requestDelete([editingId]);
-      }
-    }, [requestDelete]);
-
-    useKeyboardShortcuts({
-      enabled: !deleteConfirm,
-      onDeleteSelected: requestDeleteSelected,
-    });
+    const requestDeleteSelected = useCallback(
+      (deleteAll: boolean) => {
+        const ctx = getActivePage();
+        if (!ctx) return;
+        const s = useStore.getState();
+        const order = [...s.getSelectionOrder(ctx.fileId, ctx.page)];
+        const editingId = s.getEditingBlockId(ctx.fileId, ctx.page);
+        if (deleteAll) {
+          if (order.length > 0) {
+            requestDelete(order);
+            return;
+          }
+          if (editingId) {
+            requestDelete([editingId]);
+          }
+          return;
+        }
+        const activeId = resolveActiveBlockId(
+          order,
+          resizeTargetIdRef.current,
+          editingId
+        );
+        if (activeId) {
+          requestDelete([activeId]);
+        }
+      },
+      [requestDelete]
+    );
 
     const contextTargetIds = useMemo(() => {
       if (!ctxMenu || !blockById.has(ctxMenu.blockId)) return [];
@@ -479,11 +511,11 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
         transformer.getLayer()?.batchDraw();
         return;
       }
-      const targetId =
-        editingBlockId ??
-        (resizeTargetId && selectionOrder.includes(resizeTargetId)
-          ? resizeTargetId
-          : selectionOrder[selectionOrder.length - 1]);
+      const targetId = resolveActiveBlockId(
+        selectionOrder,
+        resizeTargetId,
+        editingBlockId
+      );
       const node = targetId ? blockRefs.current[targetId] : null;
       const nodes = node ? [node] : [];
       transformer.nodes(nodes);
@@ -493,6 +525,12 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
     const handleBlockMouseDown = useCallback(
       (e: KonvaEventObject<MouseEvent>) => {
         e.cancelBubble = true;
+        pendingDeselectRef.current = null;
+        if (e.evt.button !== 0) return;
+        if (ctxMenuOpenRef.current) {
+          setCtxMenu(null);
+          return;
+        }
         const blockId = e.target.id();
         if (!blockId) return;
         const ctx = getActivePage();
@@ -509,8 +547,18 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
           // selection draft, so their article identity is preserved across
           // resize/drag and Mark-as-Article never strips them.
           if (isMulti) return;
+          if (s.getEditingBlockId(fileId, page) === blockId) {
+            pendingDeselectRef.current = {
+              kind: "editing",
+              fileId,
+              page,
+              blockId,
+            };
+            return;
+          }
           s.clearSelection(fileId, page);
           s.setEditingBlock(fileId, { page, blockId });
+          resizeTargetIdRef.current = null;
           setResizeTargetId(null);
           return;
         }
@@ -523,24 +571,74 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
         if (isMulti) {
           if (already) {
             s.removeFromSelection(fileId, page, blockId);
+            if (resizeTargetIdRef.current === blockId) {
+              resizeTargetIdRef.current = null;
+            }
             setResizeTargetId((cur) => (cur === blockId ? null : cur));
           } else {
             s.pushSelection(fileId, page, blockId);
+            resizeTargetIdRef.current = blockId;
             setResizeTargetId(blockId);
           }
-        } else if (!already) {
+          return;
+        }
+
+        if (!already) {
           s.pushSelection(fileId, page, blockId);
+          resizeTargetIdRef.current = blockId;
           setResizeTargetId(blockId);
+          return;
+        }
+
+        // Already selected, no modifier key: first click on a non-focused block
+        // moves the Transformer focus to it (for resize/rotate/single delete);
+        // clicking the already-focused block without dragging deselects it on
+        // click, while dragging cancels the pending deselect so group drag
+        // keeps working from any member.
+        const activeId = resolveActiveBlockId(
+          order,
+          resizeTargetIdRef.current,
+          null
+        );
+        if (activeId === blockId) {
+          pendingDeselectRef.current = {
+            kind: "selection",
+            fileId,
+            page,
+            blockId,
+          };
         } else {
+          resizeTargetIdRef.current = blockId;
           setResizeTargetId(blockId);
         }
-        // Already selected, no multi-key: leave selection intact so a group drag
-        // can begin from any member of the group. The clicked member becomes
-        // the resize target so multi-selected blocks can still be adjusted
-        // one by one instead of sharing a single group transformer.
       },
       []
     );
+
+    const handleBlockClick = useCallback((e: KonvaEventObject<MouseEvent>) => {
+      e.cancelBubble = true;
+      const pending = pendingDeselectRef.current;
+      pendingDeselectRef.current = null;
+      if (!pending || e.evt.button !== 0) return;
+      const blockId = e.target.id();
+      if (blockId !== pending.blockId) return;
+      const ctx = getActivePage();
+      if (!ctx || ctx.fileId !== pending.fileId || ctx.page !== pending.page) {
+        return;
+      }
+      const s = useStore.getState();
+      if (pending.kind === "editing") {
+        if (s.getEditingBlockId(ctx.fileId, ctx.page) === blockId) {
+          s.setEditingBlock(ctx.fileId, null);
+        }
+        return;
+      }
+      s.removeFromSelection(ctx.fileId, ctx.page, blockId);
+      if (resizeTargetIdRef.current === blockId) {
+        resizeTargetIdRef.current = null;
+      }
+      setResizeTargetId((cur) => (cur === blockId ? null : cur));
+    }, []);
 
     const handleBlockTransformEnd = useCallback((e: KonvaEventObject<Event>) => {
       const ctx = getActivePage();
@@ -565,6 +663,7 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
     }, []);
 
     const handleBlockDragStart = useCallback((e: KonvaEventObject<DragEvent>) => {
+      pendingDeselectRef.current = null;
       const ctx = getActivePage();
       if (!ctx) return;
       const blockId = (e.target as KRect).id();
@@ -646,6 +745,7 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
         });
         useStore.getState().setEditingBlock(file.id, null);
         useStore.getState().pushSelection(file.id, page, id);
+        resizeTargetIdRef.current = id;
         setResizeTargetId(id);
       },
     });
@@ -655,8 +755,18 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
       onMouseUp: onDrawMouseUp,
     } = drawHandlers;
 
+    useKeyboardShortcuts({
+      enabled: !deleteConfirm && !ctxMenu && drawState.kind !== "drawing",
+      onDeleteSelected: requestDeleteSelected,
+    });
+
     const onStageMouseDown = useCallback(
       (e: KonvaEventObject<MouseEvent>) => {
+        pendingDeselectRef.current = null;
+        if (ctxMenuOpenRef.current) {
+          setCtxMenu(null);
+          return;
+        }
         // Clicking the empty canvas exits "edit mode" so the Transformer
         // handles around a previously-edited grouped block don't block the
         // user from drawing a new rubber-band selection nearby.
@@ -759,6 +869,7 @@ export const ImageCanvas = forwardRef<CanvasController, object>(
                   colorVersion={colorVersion}
                   registerRef={registerBlockRef}
                   onMouseDown={handleBlockMouseDown}
+                  onClick={handleBlockClick}
                   onTransformEnd={handleBlockTransformEnd}
                   onDragStart={handleBlockDragStart}
                   onDragMove={handleBlockDragMove}

@@ -325,4 +325,27 @@ describe("batch metadata actions", () => {
     store.getState().updateDocumentMetadata("f1", { newspaperName: "大公報" });
     expect(store.getState().documentResults.f1).toBe("大公報\n\n\n標題\n正文");
   });
+
+  it("replaceAutoBlocks swaps stale ungrouped auto boxes but keeps grouped and hand-drawn ones", () => {
+    const base = { articleId: null, articleOrder: null };
+    const s = store.getState();
+    s.addBlock("f", 1, { id: "manual", x: 0, y: 0, w: 100, h: 100, ...base });
+    s.addBlock("f", 1, { id: "oldAuto", x: 200, y: 0, w: 100, h: 100, auto: true, ...base });
+    s.addBlock("f", 1, { id: "groupedAuto", x: 400, y: 0, w: 100, h: 100, auto: true, ...base });
+    s.pushSelection("f", 1, "groupedAuto");
+    s.markSelectionAsArticle("f", 1);
+    s.pushSelection("f", 1, "oldAuto");
+
+    const added = store.getState().replaceAutoBlocks("f", 1, [
+      // Duplicates the hand-drawn box — skipped.
+      { id: "dupManual", x: 5, y: 5, w: 95, h: 95, auto: true, ...base },
+      // Same spot as the stale auto box, which is gone — so it lands.
+      { id: "newAuto", x: 200, y: 0, w: 100, h: 100, auto: true, ...base },
+    ]);
+
+    expect(added).toBe(1);
+    const ids = store.getState().getPageState("f", 1).blocks.map((b) => b.id);
+    expect(ids.sort()).toEqual(["groupedAuto", "manual", "newAuto"]);
+    expect(store.getState().getSelectionOrder("f", 1)).toEqual([]);
+  });
 });

@@ -227,6 +227,67 @@ pub async fn recognize(
     poll_timeout: Duration,
     cancel: &CancellationToken,
 ) -> AppResult<String> {
+    let json_url = submit_and_poll(
+        client,
+        job_url,
+        token,
+        model,
+        image_bytes,
+        poll_interval,
+        poll_timeout,
+        cancel,
+    )
+    .await?;
+    fetch_result(client, &json_url, cancel).await
+}
+
+/// Same job as [`recognize`], but returns the raw JSONL rows instead of the
+/// joined markdown, for callers that need the layout blocks.
+#[allow(clippy::too_many_arguments)]
+pub async fn recognize_raw(
+    client: &reqwest::Client,
+    job_url: &str,
+    token: &str,
+    model: &str,
+    image_bytes: Vec<u8>,
+    poll_interval: Duration,
+    poll_timeout: Duration,
+    cancel: &CancellationToken,
+) -> AppResult<Vec<serde_json::Value>> {
+    let json_url = submit_and_poll(
+        client,
+        job_url,
+        token,
+        model,
+        image_bytes,
+        poll_interval,
+        poll_timeout,
+        cancel,
+    )
+    .await?;
+    let body = fetch_result_body(client, &json_url, PROVIDER, cancel).await?;
+    body.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .map_err(|e| ocr_err("result", format!("jsonl line: {e}"), false))
+        })
+        .collect()
+}
+
+/// Submits one image and polls until Paddle hands back the result URL.
+#[allow(clippy::too_many_arguments)]
+async fn submit_and_poll(
+    client: &reqwest::Client,
+    job_url: &str,
+    token: &str,
+    model: &str,
+    image_bytes: Vec<u8>,
+    poll_interval: Duration,
+    poll_timeout: Duration,
+    cancel: &CancellationToken,
+) -> AppResult<String> {
     if token.is_empty() {
         return Err(AppError::Config(
             crate::tr!(
@@ -253,7 +314,7 @@ pub async fn recognize(
         submit(client, job_url, token, model, image_bytes),
     )
     .await?;
-    let json_url = poll(
+    poll(
         client,
         job_url,
         token,
@@ -262,8 +323,7 @@ pub async fn recognize(
         poll_timeout,
         cancel,
     )
-    .await?;
-    fetch_result(client, &json_url, cancel).await
+    .await
 }
 
 async fn submit(

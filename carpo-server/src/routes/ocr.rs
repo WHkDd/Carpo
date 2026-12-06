@@ -7,12 +7,12 @@ use carpo_core::{
     config::{self, NonSecretSettings, Provider},
     error::AppError,
     jobs::{
-        grouped::{ArticleOcrPlan, GroupedOcrRequest},
+        grouped::{self, ArticleOcrPlan, DetectLayoutRequest, GroupedOcrRequest},
         proofread::{ProofreadRequest, ProofreadUnit},
         whole_file::WholeFileOcrRequest,
         JobEvent, JobKind, JobListEntry, JobStarted,
     },
-    ocr,
+    ocr::{self, paddle_json::LayoutPage},
     secrets::SecretProvider,
 };
 use serde::Deserialize;
@@ -43,6 +43,29 @@ pub struct WebWholeFileOcrRequest {
     pub newspaper_name: String,
     #[serde(default)]
     pub newspaper_date: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WebDetectLayoutRequest {
+    pub file_id: Uuid,
+    pub page: u32,
+}
+
+/// Paddle layout detection for one page (draw mode's "识别版面").
+pub async fn detect_layout(
+    State(state): State<ServerState>,
+    Json(req): Json<WebDetectLayoutRequest>,
+) -> ServerResult<Json<LayoutPage>> {
+    let record = file_record(&state, req.file_id)?;
+    let settings = config::load(&state.data_dir)?;
+    let req = DetectLayoutRequest {
+        path: record.path.display().to_string(),
+        kind: record.kind,
+        page: req.page,
+    };
+    Ok(Json(
+        grouped::detect_layout(state.core.clone(), req, &settings).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]

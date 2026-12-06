@@ -18,6 +18,9 @@ export interface Block {
    *  the unrotated box, so a tilted scan can be traced without pulling in the
    *  neighbouring column. */
   rotation?: number;
+  /** Placed by "识别版面" and not touched since. Re-running detection replaces
+   *  these while they are still ungrouped; any edit makes the block manual. */
+  auto?: boolean;
   articleId: string | null;
   articleOrder: number | null;
 }
@@ -101,6 +104,9 @@ export interface PageStateSlice {
     updates: Array<{ id: string; patch: Partial<Omit<Block, "id">> }>
   ) => void;
   removeBlocks: (fileId: string, page: number, blockIds: string[]) => void;
+  /** Swaps the page's ungrouped auto blocks for `blocks`, skipping any that
+   *  mostly overlap a block that stays. Returns how many were added. */
+  replaceAutoBlocks: (fileId: string, page: number, blocks: Block[]) => number;
   addArticle: (
     fileId: string,
     page: number,
@@ -216,6 +222,15 @@ type PageFullState = QueueSlice &
 
 function refKey(ref: { page: number; blockId: string }): string {
   return `${ref.page}::${ref.blockId}`;
+}
+
+/** True when the axis-aligned overlap covers over 60% of the smaller box —
+ *  i.e. the detected block is a block the user already has. */
+function mostlyOverlaps(a: Block, b: Block): boolean {
+  const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  if (w <= 0 || h <= 0) return false;
+  return w * h > 0.6 * Math.min(a.w * a.h, b.w * b.h);
 }
 
 function pruneSelectionAndEditing(
@@ -383,7 +398,7 @@ export const createPageStateSlice: StateCreator<
       if (!ps) return;
       const idx = ps.blocks.findIndex((b) => b.id === blockId);
       if (idx === -1) return;
-      ps.blocks[idx] = { ...ps.blocks[idx]!, ...patch };
+      ps.blocks[idx] = { ...ps.blocks[idx]!, ...patch, auto: undefined };
     }),
 
   updateBlocks: (fileId, page, updates) =>
@@ -396,7 +411,7 @@ export const createPageStateSlice: StateCreator<
       for (let i = 0; i < ps.blocks.length; i++) {
         const block = ps.blocks[i]!;
         const patch = patchById.get(block.id);
-        if (patch) ps.blocks[i] = { ...block, ...patch };
+        if (patch) ps.blocks[i] = { ...block, ...patch, auto: undefined };
       }
     }),
 
@@ -410,6 +425,27 @@ export const createPageStateSlice: StateCreator<
       pruneSelectionAndEditing(state, fileId, refsForBlockIds(page, idSet));
       unassignBlockRefs(state, fileId, page, idSet);
     }),
+
+  replaceAutoBlocks: (fileId, page, blocks) => {
+    let added = 0;
+    set((state) => {
+      const key = pageKey(fileId, page);
+      const ps = state.pageStates[key] ?? makePageState();
+      const stale = new Set(
+        ps.blocks.filter((b) => b.auto && !b.articleId).map((b) => b.id)
+      );
+      ps.blocks = ps.blocks.filter((b) => !stale.has(b.id));
+      pruneSelectionAndEditing(state, fileId, refsForBlockIds(page, stale));
+      const kept = [...ps.blocks];
+      for (const block of blocks) {
+        if (kept.some((other) => mostlyOverlaps(block, other))) continue;
+        ps.blocks.push(block);
+        added++;
+      }
+      state.pageStates[key] = ps;
+    });
+    return added;
+  },
 
   addArticle: (fileId, page, article, blockIds) =>
     set((state) => {

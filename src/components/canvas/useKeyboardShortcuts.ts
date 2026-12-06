@@ -32,7 +32,7 @@ function getActiveDrawCtx() {
 }
 
 export interface UseKeyboardShortcutsArgs {
-  onDeleteSelected: () => void;
+  onDeleteSelected: (deleteAll: boolean) => void;
   enabled?: boolean;
 }
 
@@ -40,16 +40,19 @@ export function useKeyboardShortcuts({
   onDeleteSelected,
   enabled = true,
 }: UseKeyboardShortcutsArgs) {
-  const handleDelete = useCallback(() => {
-    const ctx = getActiveDrawCtx();
-    if (!ctx) return;
-    const { fileId, page } = ctx;
-    const s = useStore.getState();
-    const order = s.getSelectionOrder(fileId, page);
-    const editingId = s.getEditingBlockId(fileId, page);
-    if (order.length === 0 && !editingId) return;
-    onDeleteSelected();
-  }, [onDeleteSelected]);
+  const handleDelete = useCallback(
+    (deleteAll: boolean) => {
+      const ctx = getActiveDrawCtx();
+      if (!ctx) return;
+      const { fileId, page } = ctx;
+      const s = useStore.getState();
+      const order = s.getSelectionOrder(fileId, page);
+      const editingId = s.getEditingBlockId(fileId, page);
+      if (order.length === 0 && !editingId) return;
+      onDeleteSelected(deleteAll);
+    },
+    [onDeleteSelected]
+  );
 
   const handleUndoSelection = useCallback(() => {
     const ctx = getActiveDrawCtx();
@@ -132,15 +135,37 @@ export function useKeyboardShortcuts({
         return;
       }
 
-      // Delete / Backspace
+      // Escape clears the selection draft and exits grouped-block edit mode.
+      if (
+        e.key === "Escape" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey
+      ) {
+        const s = useStore.getState();
+        const hasSelection = s.getFileSelectionOrder(ctx.fileId).length > 0;
+        const hasEditing = s.getEditingBlockId(ctx.fileId, ctx.page) !== null;
+        if (!hasSelection && !hasEditing) return;
+        e.preventDefault();
+        if (hasSelection) s.clearSelection(ctx.fileId, ctx.page);
+        if (hasEditing) s.setEditingBlock(ctx.fileId, null);
+        return;
+      }
+
+      // Delete / Backspace: plain key deletes only the focused block;
+      // Shift / Cmd / Ctrl + Delete deletes all selected blocks on this page.
       if (e.key === "Delete" || e.key === "Backspace") {
+        if (e.altKey) return;
         const s = useStore.getState();
         const hasTarget =
           s.getSelectionOrder(ctx.fileId, ctx.page).length > 0 ||
           s.getEditingBlockId(ctx.fileId, ctx.page) !== null;
         if (!hasTarget) return;
         e.preventDefault();
-        handleDelete();
+        if (e.repeat) return;
+        const deleteAll = e.shiftKey || e.metaKey || e.ctrlKey;
+        handleDelete(deleteAll);
         return;
       }
     };

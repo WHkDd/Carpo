@@ -3,12 +3,12 @@ use std::sync::Arc;
 use carpo_core::{
     error::{AppError, AppResult},
     jobs::{
-        grouped::{self, GroupedOcrRequest},
+        grouped::{self, DetectLayoutRequest, GroupedOcrRequest},
         proofread::{self, ProofreadRequest},
         whole_file::{self, WholeFileOcrRequest},
         JobKind, JobListEntry, JobStarted,
     },
-    ocr,
+    ocr::{self, paddle_json::LayoutPage},
     state::AppState,
 };
 use tauri::{AppHandle, State};
@@ -29,6 +29,17 @@ pub async fn start_grouped_ocr(
     Ok(JobStarted {
         job_id: id.to_string(),
     })
+}
+
+/// Paddle layout detection for one page (draw mode's "识别版面").
+#[tauri::command]
+pub async fn detect_layout(
+    app: AppHandle,
+    req: DetectLayoutRequest,
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<LayoutPage> {
+    let settings = crate::config::load(&app)?;
+    grouped::detect_layout(state.inner().clone(), req, &settings).await
 }
 
 #[tauri::command]

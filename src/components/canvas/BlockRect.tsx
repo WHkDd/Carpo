@@ -17,6 +17,7 @@ export interface BlockRectProps {
   colorVersion: number;
   registerRef: (id: string, node: KRect | null) => void;
   onMouseDown: (e: KonvaEventObject<MouseEvent>) => void;
+  onClick: (e: KonvaEventObject<MouseEvent>) => void;
   onTransformEnd: (e: KonvaEventObject<Event>) => void;
   onDragStart: (e: KonvaEventObject<DragEvent>) => void;
   onDragMove: (e: KonvaEventObject<DragEvent>) => void;
@@ -35,6 +36,7 @@ function BlockRectImpl(props: BlockRectProps) {
     colorVersion,
     registerRef,
     onMouseDown,
+    onClick,
     onTransformEnd,
     onDragStart,
     onDragMove,
@@ -46,7 +48,12 @@ function BlockRectImpl(props: BlockRectProps) {
   // the prop is enough to re-render and recompute the cached colour strings.
   void colorVersion;
 
-  const baseFill = isSelected
+  // Boxes from "识别版面" that nobody has picked yet stay faint and dashed, so
+  // a page with ~100 detected blocks doesn't drown the scan.
+  const autoIdle = !!block.auto && !hasArticle && !isSelected;
+  const baseFill = autoIdle
+    ? cssHsl("--canvas-accent", 0.06)
+    : isSelected
     ? hasArticle
       ? articleHsl(articleNum!, 0.38)
       : cssHsl("--canvas-accent", 0.38)
@@ -92,12 +99,14 @@ function BlockRectImpl(props: BlockRectProps) {
       fill={baseFill}
       stroke={stroke}
       strokeWidth={(isHighlighted || isSelected || isEditing ? 2 : 1) / scale}
+      dash={autoIdle ? [6 / scale, 4 / scale] : undefined}
       perfectDrawEnabled={false}
       shadowForStrokeEnabled={false}
       hitStrokeWidth={Math.max(1, 12 / scale)}
       listening={interactive}
       draggable={interactive}
       onMouseDown={onMouseDown}
+      onClick={onClick}
       onTransformEnd={onTransformEnd}
       onDragStart={onDragStart}
       onDragMove={onDragMove}

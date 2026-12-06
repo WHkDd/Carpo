@@ -79,6 +79,26 @@ fn ocr_err(stage: &str, msg: impl Into<String>, retryable: bool) -> AppError {
     paddle_err(PROVIDER_PREFIX, stage, msg, retryable)
 }
 
+/// The settings store readable names; the Paddle serving schema only accepts
+/// `rect | quad | poly | auto` and answers anything else with HTTP 422.
+fn api_layout_shape_mode(value: &str) -> &str {
+    match value {
+        "rectangle" => "rect",
+        "quadrilateral" => "quad",
+        "polygon" => "poly",
+        other => other,
+    }
+}
+
+/// Same story as [`api_layout_shape_mode`]: the schema calls text spotting
+/// `spotting`, not the settings' `text_detection_recognition`.
+fn api_prompt_label(value: &str) -> &str {
+    match value {
+        "text_detection_recognition" => "spotting",
+        other => other,
+    }
+}
+
 /// Build the optional payload used by Paddle's document-level OCR endpoint.
 /// This is intentionally not shared with the cropped-block Paddle path:
 /// these controls ask Paddle for richer layout metadata that only the
@@ -117,8 +137,8 @@ pub fn document_payload(options: &PaddleDocumentOptions) -> serde_json::Value {
         "useOcrForImageBlock": options.use_ocr_for_image_block,
         "mergeTables": options.merge_tables,
         "relevelTitles": options.relevel_titles,
-        "layoutShapeMode": options.layout_shape_mode,
-        "promptLabel": options.prompt_label,
+        "layoutShapeMode": api_layout_shape_mode(&options.layout_shape_mode),
+        "promptLabel": api_prompt_label(&options.prompt_label),
         "repetitionPenalty": options.repetition_penalty,
         "temperature": options.temperature,
         "topP": options.top_p,
@@ -691,7 +711,7 @@ mod tests {
 
         let payload = document_payload(&options);
         assert_eq!(payload["useChartRecognition"], true);
-        assert_eq!(payload["layoutShapeMode"], "polygon");
+        assert_eq!(payload["layoutShapeMode"], "poly");
         assert_eq!(payload["promptLabel"], "table");
         assert_eq!(payload["temperature"], 0.2);
         assert_eq!(

@@ -526,6 +526,92 @@ enum BlockOutcome {
     },
 }
 
+/// One page to run layout detection on (the draw-mode "识别版面" button).
+#[derive(Debug, Clone, Deserialize)]
+pub struct DetectLayoutRequest {
+    pub path: String,
+    pub kind: FileKind,
+    pub page: u32,
+}
+
+/// Layout detection is one page, but the hosted queue is the bottleneck: on
+/// 2026-12-06 single PaddleOCR-VL-1.8 pages sat queued for tens of minutes,
+/// far past the 5-minute `PADDLE_POLL_TIMEOUT` sized for block OCR.
+const LAYOUT_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Sends the whole page to Paddle and returns its layout blocks, in the
+/// coordinate space of the uploaded image (`width`/`height`). Always Paddle,
+/// whatever the OCR provider — the other providers return text, not layout.
+/// The caller maps the blocks onto its canvas by page-size ratio.
+pub async fn detect_layout(
+    state: Arc<AppState>,
+    req: DetectLayoutRequest,
+    settings: &NonSecretSettings,
+) -> AppResult<ocr::paddle_json::LayoutPage> {
+    let token = state
+        .secrets
+        .get(SecretKey::PaddleToken)
+        .await?
+        .unwrap_or_default();
+    let job_url = if settings.paddle_url.is_empty() {
+        ocr::paddle::DEFAULT_JOB_URL
+    } else {
+        settings.paddle_url.as_str()
+    };
+    ocr::check_endpoint(job_url)?;
+
+    let cancel = CancellationToken::new();
+    let loader = PageLoader::new(
+        state.clone(),
+        req.kind,
+        PathBuf::from(&req.path),
+        settings.ocr_profile.ocr_dpi(),
+        1,
+        crate::pdf::ocr_max_long_edge(),
+    );
+    let bitmap = loader.get(req.page, &cancel).await?;
+    let (upload_w, upload_h) = bitmap.dimensions();
+    let image_bytes = tokio::task::spawn_blocking(move || encode_ocr_jpeg(&bitmap))
+        .await
+        .map_err(|e| AppError::Internal(format!("encode task join: {e}")))??;
+
+    let rows = ocr::paddle::recognize_raw(
+        &state.http,
+        job_url,
+        &token,
+        &settings.paddle_model,
+        image_bytes,
+        ocr::PADDLE_POLL_INTERVAL,
+        LAYOUT_POLL_TIMEOUT,
+        &cancel,
+    )
+    .await?;
+    // `prunedResult.width/height` is the space `block_bbox` lives in (equal
+    // to the upload on every page probed); `paddle_json` doesn't read those
+    // keys, so take them here and fall back to the upload size.
+    let pruned = rows
+        .first()
+        .and_then(|row| row.pointer("/result/layoutParsingResults/0/prunedResult"));
+    let measured = pruned.and_then(|p| {
+        Some((
+            p.get("width")?.as_f64().filter(|w| *w > 0.0)?,
+            p.get("height")?.as_f64().filter(|h| *h > 0.0)?,
+        ))
+    });
+    let (width, height) = measured.unwrap_or((upload_w as f64, upload_h as f64));
+
+    let import = ocr::paddle_json::analyze_value(serde_json::Value::Array(rows))?;
+    let mut page = import.document.pages.into_iter().next().ok_or_else(|| {
+        AppError::Internal(
+            crate::tr!("版面识别结果为空", "Layout detection returned no page").into(),
+        )
+    })?;
+    page.width = width;
+    page.height = height;
+    page.dimensions_approximate = false;
+    Ok(page)
+}
+
 pub fn secret_key_for_provider(p: Provider) -> SecretKey {
     match p {
         Provider::Paddleocr => SecretKey::PaddleToken,

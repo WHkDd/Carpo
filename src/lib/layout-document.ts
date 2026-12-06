@@ -344,3 +344,81 @@ export interface PaddleJsonImport {
   document: LayoutDocument;
   pageTexts: PaddleJsonPageText[];
 }
+
+/** A detected block as a draw-mode selection box: the unrotated rect plus
+ *  degrees clockwise about its centre (the `Block` convention). */
+export interface DetectedBoxRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  rotation?: number;
+}
+
+/** Labels that are never part of an article's text. */
+const NON_ARTICLE_LABELS = new Set([
+  "image",
+  "chart",
+  "seal",
+  "header",
+  "header_image",
+  "footer",
+  "footer_image",
+  "number",
+]);
+
+/** Below this a quad's tilt is scanner noise, not a rotated column. */
+const MIN_ROTATION_DEG = 0.5;
+
+/**
+ * Turns a page's layout blocks into selection boxes in canvas space, or
+ * `null` when the layout can't be placed on this image (see
+ * `layoutCanvasMapping`). A four-point polygon becomes a rotated rect; any
+ * other shape, or a tilt past 45° (not a column), falls back to its bbox.
+ */
+export function layoutToSelectionBoxes(
+  layout: LayoutPage,
+  image: Dimensions,
+): DetectedBoxRect[] | null {
+  const mapping = layoutCanvasMapping(layout, image);
+  if (!mapping) return null;
+  const boxes: DetectedBoxRect[] = [];
+  for (const block of layout.blocks) {
+    if (NON_ARTICLE_LABELS.has(block.label)) continue;
+    const box =
+      quadToBox(block.polygon, mapping) ?? bboxToBox(block.bbox, mapping);
+    if (box.w > 0 && box.h > 0) boxes.push(box);
+  }
+  return boxes;
+}
+
+function bboxToBox(bbox: LayoutBBox, mapping: LayoutCanvasMapping): DetectedBoxRect {
+  const r = scaleLayoutBBox(bbox, mapping);
+  return { x: r.x, y: r.y, w: r.width, h: r.height };
+}
+
+function quadToBox(
+  polygon: LayoutPoint[] | undefined,
+  mapping: LayoutCanvasMapping,
+): DetectedBoxRect | null {
+  if (!polygon || polygon.length !== 4) return null;
+  // Paddle orders quads top-left, top-right, bottom-right, bottom-left.
+  const [tl, tr, br, bl] = polygon.map(
+    ([x, y]) => [x * mapping.sx, y * mapping.sy] as const,
+  );
+  const dist = (a: readonly number[], b: readonly number[]) =>
+    Math.hypot(b[0]! - a[0]!, b[1]! - a[1]!);
+  const w = (dist(tl!, tr!) + dist(bl!, br!)) / 2;
+  const h = (dist(tl!, bl!) + dist(tr!, br!)) / 2;
+  // Screen y points down, so a positive angle is a clockwise tilt.
+  const angle =
+    (Math.atan2(tr![1] - tl![1], tr![0] - tl![0]) * 180) / Math.PI;
+  if (!Number.isFinite(w) || !Number.isFinite(angle) || Math.abs(angle) > 45) {
+    return null;
+  }
+  const cx = (tl![0] + tr![0] + br![0] + bl![0]) / 4;
+  const cy = (tl![1] + tr![1] + br![1] + bl![1]) / 4;
+  const box: DetectedBoxRect = { x: cx - w / 2, y: cy - h / 2, w, h };
+  if (Math.abs(angle) >= MIN_ROTATION_DEG) box.rotation = angle;
+  return box;
+}
