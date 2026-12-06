@@ -195,7 +195,7 @@ export const zh = {
 
   "toolbar.toggleDraw": "切换框选模式（V）",
   "toolbar.exitDraw": "退出框选",
-  "toolbar.detectLayout": "识别版面",
+  "toolbar.detectLayout": "自动识别",
   "toolbar.detectLayoutBusy": "识别中…",
   "toolbar.detectLayoutHint": "用 Paddle 识别本页版面，生成可点选的选框（重新识别只替换未归组的自动选框）",
   "toolbar.detectLayoutStop": "点击停止等待",
@@ -707,7 +707,7 @@ export const en: Record<MessageKey, string> = {
 
   "toolbar.toggleDraw": "Toggle box-selection mode (V)",
   "toolbar.exitDraw": "Exit boxes",
-  "toolbar.detectLayout": "Detect layout",
+  "toolbar.detectLayout": "Auto detect",
   "toolbar.detectLayoutBusy": "Detecting…",
   "toolbar.detectLayoutHint": "Detect this page's layout with Paddle and add the blocks as boxes to pick (re-running only replaces ungrouped detected boxes)",
   "toolbar.detectLayoutStop": "Click to stop waiting",
