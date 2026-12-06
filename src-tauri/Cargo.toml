@@ -1,6 +1,6 @@
 [package]
 name = "carpo"
-version = "0.4.5"
+version = "0.4.6"
 description = "Newspaper Layout OCR Tool"
 authors = ["Kai"]
 license = "MIT"
